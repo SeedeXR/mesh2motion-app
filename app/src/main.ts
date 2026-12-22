@@ -442,6 +442,11 @@ function renderInspector(step: StepDef): string {
            ${model.over_influence_limit} of them carry more than four bone influences;
            only the strongest four are kept.</p>`
       : ''
+  const missingMotion =
+    model.motion_not_carried > 0
+      ? `<p class="warn"><i data-lucide="alert-triangle" width="14" height="14" aria-hidden="true"></i>
+           Some of its animation is not carried: extra layers or facial shapes.</p>`
+      : ''
 
   return `${button}
     <p style="color:var(--fg-1)">${escape(loaded.name)} \u00b7 ${model.format === 'Fbx' ? 'FBX' : 'glTF'}</p>
@@ -471,7 +476,7 @@ function renderInspector(step: StepDef): string {
            <button id="rerig" class="action" ${riggingImport ? 'disabled' : ''}>Re-rig from template</button>`
         : '<p style="color:var(--fg-2)">No skeleton found. Choose a template in the next step.</p>'
     }
-    ${truncated}`
+    ${truncated}${missingMotion}`
 }
 
 /** The Choose Skeleton step: pick a creature, place its rig on the mesh. */

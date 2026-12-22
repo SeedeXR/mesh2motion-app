@@ -23,7 +23,7 @@
 
 use crate::fbx::dom::Scene;
 use crate::fbx::geometry::{self, GeometricTransform};
-use crate::fbx::{animation, model, skin, FbxError};
+use crate::fbx::{animation, model, skin, transform, FbxError};
 use crate::glb;
 use glam::{DMat4, DQuat, DVec3};
 use std::collections::HashMap;
@@ -79,25 +79,10 @@ pub fn fbx_to_gltf(scene: &Scene) -> Result<glb::Document, FbxError> {
     let mut nodes: Vec<glb::Node> = Vec::with_capacity(order.len());
     for &id in &order {
         let source = models.get(id).expect("built from the same order");
-        let (mut node_scale, mut rotation, mut translation) =
-            source.local.to_scale_rotation_translation();
-        if source.parent.is_none() {
-            node_scale *= scale;
-            translation = to_gltf.transform_point3(translation);
-            rotation = upright * rotation;
-        }
-        // A bone scaled to nothing has no direction left to decompose.
-        if !rotation.is_finite() {
-            rotation = DQuat::IDENTITY;
-        }
         nodes.push(glb::Node {
             name: source.name.clone(),
             parent: source.parent.and_then(|p| index.get(&p).copied()),
-            transform: glb::Trs {
-                translation: translation.as_vec3().to_array(),
-                rotation: rotation.as_quat().to_array(),
-                scale: node_scale.as_vec3().to_array(),
-            },
+            transform: node_transform(source.local, source.parent.is_none(), to_gltf),
             skin: None,
         });
     }
@@ -240,12 +225,32 @@ pub fn fbx_to_gltf(scene: &Scene) -> Result<glb::Document, FbxError> {
     Ok(document)
 }
 
-/// The scene's clips, on the converted nodes. A take with no motion is left out.
+/// A model's local matrix as its glTF node carries it. A root also takes on the
+/// scene's unit and up axis.
+fn node_transform(local: DMat4, root: bool, to_gltf: DMat4) -> glb::Trs {
+    let (mut scale, mut rotation, mut translation) = local.to_scale_rotation_translation();
+    if root {
+        let (unit, upright, _) = to_gltf.to_scale_rotation_translation();
+        scale *= unit;
+        translation = to_gltf.transform_point3(translation);
+        rotation = upright * rotation;
+    }
+    // A bone scaled to nothing has no direction left to decompose.
+    if !rotation.is_finite() {
+        rotation = DQuat::IDENTITY;
+    }
+    glb::Trs {
+        translation: translation.as_vec3().to_array(),
+        rotation: rotation.as_quat().to_array(),
+        scale: scale.as_vec3().to_array(),
+    }
+}
+
+/// The scene's clips, on the converted nodes.
 ///
-/// A root's keys get the turn and scale its rest transform got, or the character
-/// would leap to a hundred times its size when a clip starts.
-// ponytail: pivots are not applied to keys, as in the legacy loader. Bones have
-// none; a mechanical rig animated about a pivot would need its chain evaluated.
+/// Each key goes through the same chain as the rest pose, because the chain is
+/// not separable: a pivot turns rotation into movement, and a mirrored scale
+/// decomposes into a turn.
 fn read_clips(
     scene: &Scene,
     models: &model::ModelTree,
@@ -253,56 +258,144 @@ fn read_clips(
     nodes: &[glb::Node],
     to_gltf: DMat4,
 ) -> Vec<glb::Clip> {
-    let (scale, turn, _) = to_gltf.to_scale_rotation_translation();
-    let (clips, _) = animation::parse_all(scene, models);
-    clips
-        .into_iter()
-        .map(|clip| glb::Clip {
+    let (clips, _) = animation::playable(scene, models);
+    let convert = |clip: animation::Clip| {
+        // Translation, rotation, scale: the tracks of one model, in file order.
+        let mut order = Vec::new();
+        let mut tracks: HashMap<i64, [Option<animation::Track>; 3]> = HashMap::new();
+        for track in clip.tracks {
+            let slots = tracks.entry(track.model).or_insert_with(|| {
+                order.push(track.model);
+                [None, None, None]
+            });
+            slots[track.kind as usize].get_or_insert(track);
+        }
+        let channels = order.iter().filter_map(|id| {
+            let node = *index.get(id)?;
+            let model = models.get(*id)?;
+            Some(read_channels(
+                models,
+                model,
+                &tracks[id],
+                node,
+                &nodes[node],
+                to_gltf,
+            ))
+        });
+        glb::Clip {
             name: clip.name,
             duration: clip.duration as f32,
-            channels: clip
-                .tracks
-                .into_iter()
-                .filter_map(|track| {
-                    let node = *index.get(&track.model)?;
-                    // A skinned mesh goes where its joints do, not its node.
-                    if nodes[node].skin.is_some() {
-                        return None;
-                    }
-                    let mut values = track.values;
-                    let root = nodes[node].parent.is_none();
-                    let path = match track.kind {
-                        animation::TrackKind::Position => glb::Path::Translation,
-                        animation::TrackKind::Quaternion => glb::Path::Rotation,
-                        animation::TrackKind::Scale => glb::Path::Scale,
-                    };
-                    if root {
-                        for key in values.chunks_exact_mut(track.kind.stride()) {
-                            match path {
-                                glb::Path::Rotation => {
-                                    let q = turn.as_quat() * glam::Quat::from_slice(key);
-                                    key.copy_from_slice(&q.to_array());
-                                }
-                                glb::Path::Translation => {
-                                    let at =
-                                        to_gltf.as_mat4() * glam::Vec3::from_slice(key).extend(1.0);
-                                    key.copy_from_slice(&at.truncate().to_array());
-                                }
-                                _ => key.iter_mut().for_each(|v| *v *= scale.x as f32),
-                            }
-                        }
-                    }
-                    Some(glb::Channel {
-                        node,
-                        path,
-                        times: track.times,
-                        values,
-                    })
-                })
-                .collect(),
+            channels: channels.flatten().collect(),
+        }
+    };
+    clips.into_iter().map(convert).collect()
+}
+
+/// One model's channels in one clip.
+// ponytail: the parent is taken at rest. Only a parent whose SCALE is animated,
+// over a child that opts out of inheriting it, would need the parent's own key.
+fn read_channels(
+    models: &model::ModelTree,
+    model: &model::Model,
+    tracks: &[Option<animation::Track>; 3],
+    node: usize,
+    rest: &glb::Node,
+    to_gltf: DMat4,
+) -> Vec<glb::Channel> {
+    let mut times: Vec<f32> = tracks
+        .iter()
+        .flatten()
+        .flat_map(|t| t.times.clone())
+        .collect();
+    times.sort_by(f32::total_cmp);
+    times.dedup();
+
+    let parent = model.parent.and_then(|id| models.get(id));
+    let parent = parent.map(|p| transform::ParentTransform {
+        local: p.local,
+        world: p.world,
+    });
+    let resting = transform::local_rotation(&model.transform);
+    let mut cursors = [0usize; 3];
+    let mut keys: Vec<glb::Trs> = Vec::with_capacity(times.len());
+    for &time in &times {
+        let mut at = |slot: usize| {
+            let track = tracks[slot].as_ref()?;
+            Some(sample(track, time, &mut cursors[slot]))
+        };
+        let mut data = model.transform.clone();
+        if let Some([x, y, z, _]) = at(0) {
+            data.translation = DVec3::new(x, y, z);
+        }
+        let turn = at(1).map_or(resting, |q| DMat4::from_quat(DQuat::from_array(q)));
+        if let Some([x, y, z, _]) = at(2) {
+            data.scale = DVec3::new(x, y, z);
+        }
+        // The same fallback as the rest pose, for a parent scaled to nothing.
+        let local = transform::generate_rotated(&data, turn, parent).unwrap_or(DMat4::IDENTITY);
+        let mut key = node_transform(local, parent.is_none(), to_gltf);
+        // Neighbouring turns on one side, or a player takes the long way round.
+        let turn = glam::Quat::from_array(key.rotation);
+        let before = keys
+            .last()
+            .map_or(turn, |k| glam::Quat::from_array(k.rotation));
+        if before.dot(turn) < 0.0 {
+            key.rotation = (-turn).to_array();
+        }
+        keys.push(key);
+    }
+
+    let rest = &rest.transform;
+    let channel = |slot: usize, path, resting: &[f32], values: Vec<f32>| {
+        // A part the file does not key is written only if the chain moved it.
+        let still = |key: &[f32]| key.iter().zip(resting).all(|(a, b)| (a - b).abs() < 1e-5);
+        let moves = tracks[slot].is_some() || !values.chunks_exact(resting.len()).all(still);
+        moves.then(|| glb::Channel {
+            node,
+            path,
+            times: times.clone(),
+            values,
         })
-        .filter(|clip: &glb::Clip| !clip.channels.is_empty())
-        .collect()
+    };
+    let translations = keys.iter().flat_map(|k| k.translation).collect();
+    let rotations = keys.iter().flat_map(|k| k.rotation).collect();
+    let scales = keys.iter().flat_map(|k| k.scale).collect();
+    [
+        channel(0, glb::Path::Translation, &rest.translation, translations),
+        channel(1, glb::Path::Rotation, &rest.rotation, rotations),
+        channel(2, glb::Path::Scale, &rest.scale, scales),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// A track's value at `time`, held outside its keys. A vector leaves the fourth
+/// component at zero. `from` only moves forward, so times must ascend.
+fn sample(track: &animation::Track, time: f32, from: &mut usize) -> [f64; 4] {
+    let stride = track.kind.stride();
+    let key = |i: usize| {
+        let mut out = [0.0; 4];
+        for (out, value) in out
+            .iter_mut()
+            .zip(&track.values[i * stride..(i + 1) * stride])
+        {
+            *out = f64::from(*value);
+        }
+        glam::DVec4::from_array(out)
+    };
+    while track.times.get(*from + 1).is_some_and(|&next| next <= time) {
+        *from += 1;
+    }
+    let (start, a) = (track.times[*from], key(*from));
+    let Some(&end) = track.times.get(*from + 1).filter(|_| time > start) else {
+        return a.to_array();
+    };
+    let (b, t) = (key(*from + 1), f64::from((time - start) / (end - start)));
+    if stride == 4 {
+        return DQuat::from_vec4(a).slerp(DQuat::from_vec4(b), t).to_array();
+    }
+    a.lerp(b, t).to_array()
 }
 
 /// Where a skin's bones and mesh stood when it was bound, in file space.

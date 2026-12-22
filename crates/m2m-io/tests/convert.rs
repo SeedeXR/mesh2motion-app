@@ -748,6 +748,214 @@ fn an_fbx_carries_its_own_clips() {
     assert_eq!(back.clips[0].channels.len(), clip.channels.len());
 }
 
+/// A curve node on `model`, with one curve per axis: `(ticks/s, values)`, and the
+/// key attributes, if any. Ids count up from `id`.
+fn curves(id: i64, channel: &str, keys: [(&str, &str); 3], attributes: &str) -> String {
+    let mut out = format!("AnimationCurveNode: {id}, \"AnimCurveNode::{channel}\", \"\" {{\n}}\n");
+    for (axis, (times, values)) in keys.iter().enumerate() {
+        let ticks: Vec<String> = times
+            .split(',')
+            .filter(|t| !t.is_empty())
+            .map(|t| ((t.parse::<f64>().unwrap() * 46_186_158_000.0) as i64).to_string())
+            .collect();
+        let (n, ticks, curve) = (ticks.len(), ticks.join(","), id + 1 + axis as i64);
+        out += &format!(
+            "AnimationCurve: {curve}, \"AnimCurve::\", \"\" {{\nKeyTime: *{n} {{\na: {ticks}\n}}\n\
+             KeyValueFloat: *{n} {{\na: {values}\n}}\n{attributes}}}\n"
+        );
+    }
+    out
+}
+
+/// Connects what [`curves`] made to a layer and a model.
+fn driven(id: i64, layer: i64, model: i64, property: &str) -> Vec<(i64, i64, &str)> {
+    vec![
+        (id, layer, ""),
+        (id, model, property),
+        (id + 1, id, "d|X"),
+        (id + 2, id, "d|Y"),
+        (id + 3, id, "d|Z"),
+    ]
+}
+
+const TAKE: &str = "AnimationStack: 100, \"AnimStack::walk\", \"\" {\n}\n\
+                    AnimationLayer: 101, \"AnimLayer::Base\", \"\" {\n}\n";
+
+/// A clip that keys the rest pose must leave every node where it rests, whatever
+/// the node's chain does: pivots, mirrored scale, a parent's scale refused.
+#[test]
+fn a_clip_of_the_rest_pose_moves_nothing() {
+    let parent = "Model: 1, \"Model::parent\", \"Null\" {\nProperties70:  {\n\
+                  P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",2,2,2\n}\n}\n";
+    for extra in [
+        "P: \"RotationPivot\", \"Vector3D\", \"Vector\", \"\",0,50,0",
+        "P: \"InheritType\", \"enum\", \"\", \"\",2",
+        "P: \"PreRotation\", \"Vector3D\", \"Vector\", \"\",0,90,0",
+    ] {
+        for scale in ["1,1,1", "-1,-1,1", "-1,1,1"] {
+            let child = format!(
+                "Model: 2, \"Model::child\", \"LimbNode\" {{\nProperties70:  {{\n{extra}\n\
+                 P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",1,2,3\n\
+                 P: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",30,0,0\n\
+                 P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",{scale}\n}}\n}}\n"
+            );
+            let s: Vec<String> = scale.split(',').map(|v| format!("{v},{v}")).collect();
+            let still = |x, y, z| [("0,1", x), ("0,1", y), ("0,1", z)];
+            let objects = [
+                parent,
+                &child,
+                TAKE,
+                &curves(200, "T", still("1,1", "2,2", "3,3"), ""),
+                &curves(300, "R", still("30,30", "0,0", "0,0"), ""),
+                &curves(400, "S", still(&s[0], &s[1], &s[2]), ""),
+            ]
+            .concat();
+            let mut connections = vec![(1, 0, ""), (2, 1, ""), (101, 100, "")];
+            connections.extend(driven(200, 101, 2, "Lcl Translation"));
+            connections.extend(driven(300, 101, 2, "Lcl Rotation"));
+            connections.extend(driven(400, 101, 2, "Lcl Scaling"));
+            let document = ascii(&objects, &connections, "");
+            let channels = &document.clips[0].channels;
+            assert_eq!(channels.len(), 3);
+            for channel in channels {
+                let rest = &document.nodes[channel.node].transform;
+                let rest = match channel.path {
+                    glb::Path::Translation => rest.translation.to_vec(),
+                    glb::Path::Rotation => rest.rotation.to_vec(),
+                    _ => rest.scale.to_vec(),
+                };
+                for key in channel.values.chunks_exact(rest.len()) {
+                    let off = key.iter().zip(&rest).map(|(a, b)| (a - b).abs());
+                    assert!(
+                        off.fold(0.0, f32::max) < 1e-4,
+                        "{extra}, scale {scale}: {:?} {key:?} rests at {rest:?}",
+                        channel.path
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// What Maya 2027 says its own exported keys mean, at frames 10 to 40 of 30: an
+/// eased curve and a stepped one, from a take that starts a third of a second in.
+#[test]
+fn eased_and_stepped_keys_play_as_maya_plays_them() {
+    let bone = "Model: 1, \"Model::root\", \"LimbNode\" {\n}\n";
+    let attributes = |flags: &str| {
+        format!(
+            "KeyAttrFlags: *1 {{\na: {flags}\n}}\nKeyAttrDataFloat: *4 {{\na: 0,0,0,0\n}}\n\
+             KeyAttrRefCount: *1 {{\na: 2\n}}\n"
+        )
+    };
+    let (from, to) = (10.0 / 30.0, 40.0 / 30.0);
+    let span = format!("{from},{to}");
+    let play = |flags: &str, values: &str| {
+        let keys = [(&*span, values), (&*span, "0,0"), (&*span, "0,0")];
+        let objects = [bone, TAKE, &curves(200, "T", keys, &attributes(flags))].concat();
+        let mut connections = vec![(1, 0, ""), (101, 100, "")];
+        connections.extend(driven(200, 101, 1, "Lcl Translation"));
+        let document = ascii(
+            &objects,
+            &connections,
+            "P: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100",
+        );
+        let clip = &document.clips[0];
+        assert!((clip.duration - 1.0).abs() < 1e-5, "{}", clip.duration);
+        let channel = clip.channels[0].clone();
+        assert_eq!(channel.times[0], 0.0);
+        move |frame: f32| {
+            let time = (frame - 10.0) / 30.0;
+            let i = channel
+                .times
+                .partition_point(|&t| t <= time)
+                .clamp(1, channel.times.len() - 1);
+            let (a, b) = (channel.times[i - 1], channel.times[i]);
+            let t = ((time - a) / (b - a)).clamp(0.0, 1.0);
+            channel.values[(i - 1) * 3] * (1.0 - t) + channel.values[i * 3] * t
+        }
+    };
+    let eased = play("1032", "0,8");
+    for (frame, maya) in [
+        (15.0, 0.592_59),
+        (20.0, 2.074_07),
+        (25.0, 4.0),
+        (35.0, 7.407_41),
+    ] {
+        let ours = eased(frame);
+        assert!(
+            (ours - maya).abs() < 0.03,
+            "frame {frame}: {ours}, Maya {maya}"
+        );
+    }
+    let stepped = play("2", "0,90");
+    for (frame, maya) in [(20.0, 0.0), (39.0, 0.0), (40.0, 90.0)] {
+        assert!(
+            (stepped(frame) - maya).abs() < 1e-3,
+            "frame {frame}: {}",
+            stepped(frame)
+        );
+    }
+}
+
+/// The offered clips are the playable ones, each under a name of its own.
+#[test]
+fn a_take_with_no_keys_is_neither_offered_nor_converted() {
+    let bone = "Model: 1, \"Model::root\", \"LimbNode\" {\n}\n";
+    let second = TAKE.replace("100", "110").replace("101", "111");
+    let third = TAKE.replace("100", "120").replace("101", "121");
+    let keyed = [("-1,1", "0,8"); 3];
+    let objects = [
+        bone,
+        TAKE,
+        &second,
+        &third,
+        &curves(200, "T", keyed, ""),
+        &curves(210, "T", keyed, ""),
+        &curves(220, "T", [("", ""); 3], ""),
+    ]
+    .concat();
+    let mut connections = vec![(1, 0, ""), (101, 100, ""), (111, 110, ""), (121, 120, "")];
+    for (id, layer) in [(200, 101), (210, 111), (220, 121)] {
+        connections.extend(driven(id, layer, 1, "Lcl Translation"));
+    }
+    let document = ascii(&objects, &connections, "");
+    let names: Vec<&str> = document.clips.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["walk", "walk (2)"]);
+    for clip in &document.clips {
+        assert_eq!(clip.channels[0].times, [0.0, 2.0], "starts at zero");
+    }
+}
+
+/// A skinned mesh's node can carry the character. Baking the mesh for display must
+/// leave that node, its children and their motion alone.
+#[test]
+fn motion_on_a_skinned_node_still_moves_its_children() {
+    let mut document = document();
+    let mesh = document.nodes.iter().position(|n| n.skin.is_some());
+    let mesh = mesh.expect("a skinned node");
+    let hips = document.clips[0].channels[0].node;
+    document.nodes[hips].parent = Some(mesh);
+    document.clips[0].channels[0].node = mesh;
+    let before = document.nodes[mesh].transform.clone();
+    document.bake_skinned_meshes();
+    assert!(
+        document.nodes[mesh].skin.is_none(),
+        "the carrier stays a carrier"
+    );
+    assert_eq!(document.nodes[mesh].transform.scale, before.scale);
+    assert_eq!(document.nodes[hips].parent, Some(mesh));
+    let skinned: Vec<usize> = (0..document.nodes.len())
+        .filter(|&n| document.nodes[n].skin.is_some())
+        .collect();
+    assert!(skinned.iter().all(|&n| document.nodes[n].parent.is_none()));
+    let drawn = document.primitives.iter().filter_map(|p| p.node);
+    assert!(
+        drawn.clone().all(|n| skinned.contains(&n)),
+        "the mesh went with its skin"
+    );
+}
+
 /// Four shipped characters carry a leftover quarter turn on their mesh node.
 #[test]
 fn a_skin_places_its_mesh_whatever_the_node_says() {
@@ -799,10 +1007,16 @@ fn baking_flattens_skinned_nodes_for_display() {
     prop.parent = mesh_node;
     prop.skin = None;
     prop.transform.translation = [1.0, 2.0, 3.0];
+    let prop_index = document.nodes.len();
     document.nodes.push(prop);
-    let prop_world = *document.world_transforms().last().expect("nodes");
+    let prop_local = document.nodes[prop_index].transform.clone();
+    let prop_world = document.world_transforms()[prop_index];
     document.bake_skinned_meshes();
-    let after = *document.world_transforms().last().expect("nodes");
+    let after = document.world_transforms()[prop_index];
+    assert_eq!(
+        document.nodes[prop_index].transform.translation, prop_local.translation,
+        "its keys are relative to the parent it had"
+    );
     assert!(
         after.abs_diff_eq(prop_world, 1e-5),
         "{after} != {prop_world}"

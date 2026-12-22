@@ -25,7 +25,7 @@ async function open(page: Page, overrides: Record<string, unknown> = {}): Promis
         import_model: {
           name: 'fox.glb',
           path: '/fox.glb',
-          import: { format: 'Glb', meshes: 1, bones: ['a', 'b'], skinned_meshes: 1, clips: ['Own"Clip'], over_influence_limit: 0 }
+          import: { format: 'Glb', meshes: 1, bones: ['a', 'b'], skinned_meshes: 1, clips: ['Own"Clip'], motion_not_carried: 0, over_influence_limit: 0 }
         },
         skeleton_templates: [{ name: 'fox', bones: 2, chains: [], available: true, guidance: '' }],
         fit_skeleton: rig,

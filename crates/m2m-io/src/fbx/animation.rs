@@ -39,7 +39,7 @@ use crate::fbx::dom::{Object, Scene};
 use crate::fbx::model::ModelTree;
 use crate::fbx::transform::EulerOrder;
 use glam::{DQuat, DVec3};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Most keys one curve may carry.
 ///
@@ -219,7 +219,9 @@ pub fn parse_all(scene: &Scene, models: &ModelTree) -> (Vec<Clip>, AnimationRepo
             // and property in one clip, which a player either double-applies
             // or resolves arbitrarily. Skipped layers are counted rather than
             // silently ignored.
-            let layers = scene.children_of(stack.id, Some("AnimationLayer"));
+            // An empty layer has nothing to apply or to skip.
+            let mut layers = scene.children_of(stack.id, Some("AnimationLayer"));
+            layers.retain(|&l| !scene.children_of(l, Some("AnimationCurveNode")).is_empty());
             report.extra_layers_skipped += layers.len().saturating_sub(1);
             let tracks: Vec<Track> = layers
                 .first()
@@ -238,6 +240,38 @@ pub fn parse_all(scene: &Scene, models: &ModelTree) -> (Vec<Clip>, AnimationRepo
             }
         })
         .collect();
+    (clips, report)
+}
+
+/// The clips a player can be offered: each moves something, starts at zero, and
+/// has a name of its own, because the app picks clips by name.
+pub fn playable(scene: &Scene, models: &ModelTree) -> (Vec<Clip>, AnimationReport) {
+    let (mut clips, report) = parse_all(scene, models);
+    let mut taken = HashSet::new();
+    for (i, clip) in clips.iter_mut().enumerate() {
+        clip.tracks.retain(|t| !t.times.is_empty());
+        if clip.tracks.is_empty() {
+            continue;
+        }
+        // A take cut from the middle of a timeline keeps that timeline's times.
+        let firsts = clip.tracks.iter().map(|t| t.times[0]);
+        let start = firsts.fold(f32::INFINITY, f32::min);
+        for time in clip.tracks.iter_mut().flat_map(|t| &mut t.times) {
+            *time -= start;
+        }
+        clip.duration = clip.tracks.iter().fold(0.0, |longest: f64, t| {
+            longest.max(t.times.last().copied().unwrap_or(0.0).into())
+        });
+        if clip.name.is_empty() {
+            clip.name = "Take".into();
+        }
+        let (name, mut n) = (clip.name.clone(), i + 1);
+        while !taken.insert(clip.name.clone()) {
+            clip.name = format!("{name} ({n})");
+            n += 1;
+        }
+    }
+    clips.retain(|c| !c.tracks.is_empty());
     (clips, report)
 }
 
@@ -315,6 +349,8 @@ fn attach_curve(
         values.truncate(MAX_KEYS_PER_CURVE);
     }
 
+    let (times, values) = between_keys(curve, times, values);
+
     // The connection's property name carries the axis: `d|X`, `d|Y`, `d|Z`.
     let parent = scene.links.get(&curve.id).and_then(|l| l.parents.first());
     let axis = parent.and_then(|p| p.property.as_deref()).and_then(|p| {
@@ -335,6 +371,76 @@ fn attach_curve(
         },
         _ => report.unattached_curves += 1,
     }
+}
+
+/// Adds the keys that make straight lines follow a stepped or eased curve.
+///
+/// Every track is played linearly, so a hold needs a key just before it ends and
+/// an ease needs a few along its way. Curves baked to a key per frame, as Mixamo
+/// writes them, gain none.
+// ponytail: weighted tangents are read as unweighted, and "constant, next" as
+// plain constant. Read the weights if a file's easing is visibly off.
+fn between_keys(curve: &Object, times: Vec<f64>, values: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+    const CONSTANT: i64 = 0x2;
+    const CUBIC: i64 = 0x8;
+    /// How long a step takes. Short of a frame, and still distinct as an `f32`.
+    const STEP: f64 = 1e-3;
+    /// Sixteen lines stay within 0.3% of a cubic, and bound what a file can ask for.
+    const MOST: f64 = 16.0;
+
+    let array = |name: &str| curve.node.child(name).and_then(|n| n.properties.first());
+    let whole = |name| {
+        array(name)
+            .and_then(FbxProperty::as_i64_vec)
+            .unwrap_or_default()
+    };
+    let (flags, shared) = (whole("KeyAttrFlags"), whole("KeyAttrRefCount"));
+    let slopes = array("KeyAttrDataFloat")
+        .and_then(FbxProperty::as_f64_vec)
+        .unwrap_or_default();
+
+    let mut out = (
+        Vec::with_capacity(times.len()),
+        Vec::with_capacity(times.len()),
+    );
+    let mut add = |time: f64, value: f64| {
+        out.0.push(time);
+        out.1.push(value);
+    };
+    // Attributes are run-length encoded: each serves the next `shared` keys.
+    let (mut attribute, mut left) = (0, shared.first().copied().unwrap_or(i64::MAX));
+    for i in 0..times.len() {
+        while left <= 0 && attribute < flags.len() {
+            attribute += 1;
+            left = shared.get(attribute).copied().unwrap_or(i64::MAX);
+        }
+        left -= 1;
+        let (start, from) = (times[i], values[i]);
+        add(start, from);
+        let (Some(&end), Some(&to)) = (times.get(i + 1), values.get(i + 1)) else {
+            break;
+        };
+        let gap = end - start;
+        let flag = flags.get(attribute).copied().unwrap_or(0);
+        if flag & CONSTANT != 0 && gap > STEP {
+            add(end - STEP, from);
+        } else if flag & CUBIC != 0 {
+            let slope = |k| slopes.get(attribute * 4 + k).copied().unwrap_or(0.0) * gap;
+            let (leaving, arriving) = (slope(0), slope(1));
+            // A hair under, so a gap of one frame is not rounded up to two.
+            let pieces = (gap * 30.0 - 0.01).ceil().clamp(1.0, MOST) as usize;
+            for piece in 1..pieces {
+                let t = piece as f64 / pieces as f64;
+                let (t2, t3) = (t * t, t * t * t);
+                let value = (2.0 * t3 - 3.0 * t2 + 1.0) * from
+                    + (t3 - 2.0 * t2 + t) * leaving
+                    + (3.0 * t2 - 2.0 * t3) * to
+                    + (t3 - t2) * arriving;
+                add(start + gap * t, value);
+            }
+        }
+    }
+    out
 }
 
 fn curve_nodes(scene: &Scene, report: &mut AnimationReport) -> HashMap<i64, CurveNode> {
@@ -388,26 +494,20 @@ fn layer_tracks(
         // table by the child's index, so a Model's T and R channels are
         // separate entries rather than being merged.
         let track = match node.channel {
-            Channel::Translation => {
-                let (_, _, translation) = model.local.to_scale_rotation_translation();
-                Some(vector_track(
-                    model_id,
-                    TrackKind::Position,
-                    node,
-                    translation,
-                    report,
-                ))
-            }
-            Channel::Scale => {
-                let (scale, _, _) = model.local.to_scale_rotation_translation();
-                Some(vector_track(
-                    model_id,
-                    TrackKind::Scale,
-                    node,
-                    scale,
-                    report,
-                ))
-            }
+            Channel::Translation => Some(vector_track(
+                model_id,
+                TrackKind::Position,
+                node,
+                model.transform.translation,
+                report,
+            )),
+            Channel::Scale => Some(vector_track(
+                model_id,
+                TrackKind::Scale,
+                node,
+                model.transform.scale,
+                report,
+            )),
             Channel::Rotation => rotation_track(model_id, node, model, report),
         };
         if let Some(track) = track {
@@ -430,45 +530,9 @@ fn merged_times(node: &CurveNode) -> Vec<f64> {
     times
 }
 
-/// A position or scale track.
+/// A position or scale track, in the file's own `Lcl` values.
 ///
-/// Where an axis has no key at a given time, the previous key's value carries
-/// forward — starting from the Model's own value for that axis.
-/// Advances one axis's forward cursor to `time` and, if a key sits exactly
-/// there, updates `previous` with it — holding the last good value and counting
-/// a lost key when the value is non-finite.
-fn advance_axis(
-    curve: Option<&Curve>,
-    time: f64,
-    cursor: &mut usize,
-    previous: &mut f64,
-    non_finite: &mut usize,
-) {
-    let Some(curve) = curve else {
-        return;
-    };
-    // Skip any of this curve's keys that the merged array has already passed.
-    // That cannot happen while the curve's times are sorted — and they are, in
-    // every real file — but a malformed one must not make the cursor stick.
-    while *cursor < curve.times.len() && curve.times[*cursor] < time {
-        *cursor += 1;
-    }
-    // Exact equality is right here: the merged array is built from these very
-    // floats, so a key either is in it or is not.
-    if curve.times.get(*cursor) == Some(&time) {
-        let i = *cursor;
-        *cursor += 1;
-        match curve.values.get(i) {
-            // A non-finite position or scale would place the bone nowhere and
-            // take the mesh with it. Hold the last good value instead, and say
-            // that a key was lost.
-            Some(&v) if v.is_finite() => *previous = v,
-            Some(_) => *non_finite += 1,
-            None => {}
-        }
-    }
-}
-
+/// An axis with no curve holds the Model's own value.
 fn vector_track(
     model: i64,
     kind: TrackKind,
@@ -477,29 +541,25 @@ fn vector_track(
     report: &mut AnimationReport,
 ) -> Track {
     let times = merged_times(node);
-    let mut previous = [initial.x, initial.y, initial.z];
-    let mut values = Vec::with_capacity(times.len() * 3);
-    let mut non_finite = 0usize;
-
-    // One forward cursor per axis rather than a search per key. The merged
-    // array is the sorted union of all three axes' times, so each axis's own
-    // times appear in it in order and a single pass finds them all — turning
-    // what was quadratic in the key count into linear. At the reference rig's
-    // 7844 keys the difference was immaterial, but the count comes from the
-    // file, and a quadratic walk over a million keys is a hang, not a delay.
-    let mut cursor = [0usize; 3];
-    for &time in &times {
-        for ((curve, previous), cursor) in node
-            .axes
-            .iter()
-            .zip(previous.iter_mut())
-            .zip(cursor.iter_mut())
-        {
-            advance_axis(curve.as_ref(), time, cursor, previous, &mut non_finite);
-            values.push(*previous as f32);
+    let initial = initial.to_array();
+    let axes: [Vec<f64>; 3] = std::array::from_fn(|axis| {
+        let mut curve = node.axes[axis].clone();
+        // A non-finite position or scale would place the bone nowhere and take
+        // the mesh with it. Hold the last good value, and say a key was lost.
+        let mut last = initial[axis];
+        for value in curve.iter_mut().flat_map(|c| &mut c.values) {
+            if value.is_finite() {
+                last = *value;
+            } else {
+                report.non_finite_keys += 1;
+                *value = last;
+            }
         }
-    }
-    report.non_finite_keys += non_finite;
+        synchronise(curve.as_ref(), &times, initial[axis])
+    });
+    let values = (0..times.len())
+        .flat_map(|i| axes.each_ref().map(|axis| axis[i] as f32))
+        .collect();
     Track {
         model,
         kind,

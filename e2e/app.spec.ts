@@ -12,6 +12,7 @@ const IMPORTED = {
     bones: Array.from({ length: 35 }, (_, i) => `bone_${i}`),
     skinned_meshes: 1,
     clips: [],
+    motion_not_carried: 0,
     over_influence_limit: 0
   }
 }

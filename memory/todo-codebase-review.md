@@ -96,6 +96,9 @@ Baseline before any change: fmt, clippy, `cargo test --workspace`, tsc, vitest, 
 - [x] H9 "Animate its own clips" was offered for FBX, whose clips were never converted.
 - [x] H10 CI: GitHub retired `macos-14`, so Rust test, lint and bundle had been cancelled
       on every run, nightly ones included. Now `macos-latest`.
+- [x] H11 FBX clips: keys go through the rest pose's own transform chain (pivots, mirrored
+      scale, inherit type); stepped and eased keys match Maya 2027; takes start at zero,
+      with unique names; layers and facial shapes that are not carried are announced.
 - Not a bug: an attribute with neither view nor sparse data; `gltf` rejects the file.
 
 ## Decided against

@@ -511,6 +511,38 @@ impl Document {
     /// With the geometry now in world space, each inverse bind is just the
     /// inverse of its joint's world transform.
     pub fn bake_skinned_meshes(&mut self) {
+        // A node that also carries children, motion or weights stays as it is,
+        // and the mesh moves to a node of its own.
+        let mut busy = vec![false; self.nodes.len()];
+        let parents = self.nodes.iter().filter_map(|n| n.parent);
+        let moved = self.clips.iter().flat_map(|c| &c.channels).map(|c| c.node);
+        let joints = self.skins.iter().flat_map(|s| &s.joints).copied();
+        for node in parents.chain(moved).chain(joints) {
+            if let Some(busy) = busy.get_mut(node) {
+                *busy = true;
+            }
+        }
+        let mut home: Vec<usize> = (0..self.nodes.len()).collect();
+        for n in 0..home.len() {
+            if busy[n] && self.nodes[n].skin.is_some() {
+                home[n] = self.nodes.len();
+                let mut own = self.nodes[n].clone();
+                own.parent = Some(n);
+                own.transform = glam::Mat4::IDENTITY.into();
+                self.nodes[n].skin = None;
+                self.nodes.push(own);
+            }
+        }
+        for node in self.primitives.iter_mut().filter_map(|p| p.node.as_mut()) {
+            *node = home.get(*node).copied().unwrap_or(*node);
+        }
+        // Morph weights belong to the mesh, not to the node that carried it.
+        for channel in self.clips.iter_mut().flat_map(|c| &mut c.channels) {
+            if channel.path == Path::MorphWeights {
+                channel.node = home.get(channel.node).copied().unwrap_or(channel.node);
+            }
+        }
+
         let world = self.world_transforms();
         let has_skin: Vec<bool> = self.nodes.iter().map(|node| node.skin.is_some()).collect();
         let skinned = |n: usize| has_skin.get(n).copied().unwrap_or(false);
@@ -529,13 +561,6 @@ impl Document {
                 if let Some(ibm) = skin.inverse_bind_matrices.get_mut(slot) {
                     *ibm = joint_world.inverse().to_cols_array();
                 }
-            }
-        }
-
-        // Whatever hangs off a flattened node keeps its place in the world.
-        for (node, world) in self.nodes.iter_mut().zip(&world) {
-            if node.parent.is_some_and(&skinned) {
-                node.transform = (*world).into();
             }
         }
 
