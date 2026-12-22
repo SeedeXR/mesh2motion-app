@@ -9,7 +9,7 @@ the motion, fast.
         <model.glb> <out_dir> [max_frames]
 
 `max_frames` (default 120) caps a very long clip so the encode stays quick.
-Prints `FRAMES <n>` and `FPS <n>`, one `RENDERED <path>` per frame, exits
+Prints `FRAMES <n>` and `FPS <rate>` (fractional once frames are skipped), one `RENDERED <path>` per frame, exits
 non-zero on failure.
 """
 
@@ -51,7 +51,8 @@ def main() -> int:
     # Cap: sample evenly if the clip is longer than max_frames.
     step = max(1, math.ceil(total / max_frames))
     frames = list(range(lo_f, hi_f + 1, step))
-    fps = int(round(scene.render.fps / max(1, scene.render.fps_base))) or 24
+    # Skipping frames must slow playback by as much, or the clip runs fast.
+    fps = scene.render.fps / scene.render.fps_base / step
     print(f"FRAMES {len(frames)}")
     print(f"FPS {fps}")
 
@@ -85,9 +86,10 @@ def main() -> int:
     track.track_axis = "TRACK_NEGATIVE_Z"
     track.up_axis = "UP_Y"
     scene.camera = camera
+    # Blender is Z-up, and a glTF's front faces -Y once imported.
     # A fixed front-3/4 view for the whole clip so the motion, not the camera, moves.
     distance = radius * 3.2
-    camera.location = center + Vector((distance * 0.85, radius * 0.5, distance * 0.55))
+    camera.location = center + Vector((distance * 0.55, -distance * 0.85, radius * 0.5))
 
     scene.render.engine = "BLENDER_WORKBENCH"
     scene.render.resolution_x = 512

@@ -231,7 +231,7 @@ impl Server {
         let glb = pipeline::export_glb(model, fitted, self.session.falloff, animation)
             .map_err(|e| e.to_string())?;
         let blender = m2m_bridge::blender_path().map_err(|e| e.to_string())?;
-        let paths = m2m_bridge::render_views(&glb, num_views, frame, overlay, &blender)
+        let (_dir, paths) = m2m_bridge::render_views(&glb, num_views, frame, overlay, &blender)
             .map_err(|e| e.to_string())?;
 
         let mut content = vec![json!({
@@ -251,10 +251,6 @@ impl Server {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
             let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
             content.push(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
-            let _ = std::fs::remove_file(path);
-        }
-        if let Some(dir) = paths.first().and_then(|p| p.parent()) {
-            let _ = std::fs::remove_dir_all(dir);
         }
         Ok(content)
     }
@@ -272,13 +268,8 @@ impl Server {
             .clamp(8, 240) as u32;
         let glb = self.animated_glb(&clip)?;
         let blender = m2m_bridge::blender_path().map_err(|e| e.to_string())?;
-        let (frames, fps) =
+        let (dir, frames, fps) =
             m2m_bridge::render_animation(&glb, max_frames, &blender).map_err(|e| e.to_string())?;
-        let frames_dir = frames
-            .first()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf);
-
         let out = args
             .get("path")
             .and_then(Value::as_str)
@@ -286,24 +277,21 @@ impl Server {
             .unwrap_or_else(|| std::env::temp_dir().join(format!("m2m-{}.mp4", sanitize(&clip))));
 
         let mut content = Vec::new();
-        match (m2m_bridge::ffmpeg_path(), frames_dir.as_deref()) {
-            (Ok(ffmpeg), Some(dir)) => {
-                m2m_bridge::encode_video(dir, fps, &out, &ffmpeg).map_err(|e| e.to_string())?;
+        match m2m_bridge::ffmpeg_path() {
+            Ok(ffmpeg) => {
+                m2m_bridge::encode_video(dir.path(), fps, &out, &ffmpeg).map_err(|e| e.to_string())?;
                 content.push(json!({ "type": "text", "text": format!(
-                    "rendered {} frames of '{clip}' at {fps} fps, encoded to {}",
+                    "rendered {} frames of '{clip}' at {fps:.1} fps, encoded to {}",
                     frames.len(), out.display()
                 )}));
             }
-            _ => content.push(json!({ "type": "text", "text": format!(
-                "rendered {} frames of '{clip}' at {fps} fps; ffmpeg not found so no mp4 (set M2M_FFMPEG). Sample frames below.",
+            Err(_) => content.push(json!({ "type": "text", "text": format!(
+                "rendered {} frames of '{clip}' at {fps:.1} fps; ffmpeg not found so no mp4 (set M2M_FFMPEG). Sample frames below.",
                 frames.len()
             )})),
         }
         for path in sample_evenly(&frames, 5) {
             content.push(image_content(&path)?);
-        }
-        if let Some(dir) = frames_dir {
-            let _ = std::fs::remove_dir_all(dir);
         }
         Ok(content)
     }
@@ -327,18 +315,11 @@ impl Server {
             .map_err(|e| format!("{e} — needed to sample the reference video"))?;
         let glb = self.animated_glb(&clip)?;
         let blender = m2m_bridge::blender_path().map_err(|e| e.to_string())?;
-        let (rendered, _fps) =
+        let (_rendered_dir, rendered, _fps) =
             m2m_bridge::render_animation(&glb, 120, &blender).map_err(|e| e.to_string())?;
-        let rendered_dir = rendered
-            .first()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf);
-        let reference_frames = m2m_bridge::sample_video_frames(Path::new(&reference), n, &ffmpeg)
-            .map_err(|e| e.to_string())?;
-        let reference_dir = reference_frames
-            .first()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf);
+        let (_reference_dir, reference_frames) =
+            m2m_bridge::sample_video_frames(Path::new(&reference), n, &ffmpeg)
+                .map_err(|e| e.to_string())?;
 
         let mut content = vec![json!({ "type": "text", "text": format!(
             "Comparing clip '{clip}' (rendered) against reference '{reference}'. {n} evenly-spaced frames of each follow — judge pose and timing qualitatively (not a numeric metric).",
@@ -350,9 +331,6 @@ impl Server {
         content.push(json!({ "type": "text", "text": "— reference video:" }));
         for path in &reference_frames {
             content.push(image_content(path)?);
-        }
-        for dir in [rendered_dir, reference_dir].into_iter().flatten() {
-            let _ = std::fs::remove_dir_all(dir);
         }
         Ok(content)
     }

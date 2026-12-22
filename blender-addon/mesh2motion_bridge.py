@@ -148,6 +148,8 @@ def read_request(conn):
         buffer += chunk
     line, rest = buffer.split(b"\n", 1)
     header = json.loads(line.decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError("the header is not a JSON object")
     length = int(header.get("len", 0))
     payload = rest
     while len(payload) < length:
@@ -177,6 +179,11 @@ def _render_scene():
 
     scene = bpy.context.scene
     created = []
+    # The artist's own settings: put back whatever happens below.
+    render = scene.render
+    kept = {name: getattr(render, name)
+            for name in ("engine", "resolution_x", "resolution_y", "filepath")}
+    camera = scene.camera
     try:
         if scene.camera is None:
             meshes = [o for o in bpy.data.objects if o.type == "MESH"]
@@ -210,8 +217,13 @@ def _render_scene():
         os.remove(path)
         return data
     finally:
+        for name, value in kept.items():
+            setattr(render, name, value)
+        scene.camera = camera
         for obj in created:
+            data = obj.data
             bpy.data.objects.remove(obj, do_unlink=True)
+            bpy.data.cameras.remove(data)
 
 
 def handle_request(header, payload, reset=False):
@@ -289,7 +301,9 @@ _server_state = {"thread": None, "stop": False, "queue": [], "port": DEFAULT_POR
 
 
 def is_running():
-    return _server_state["thread"] is not None
+    # A thread that failed to bind its port has ended, and is not a server.
+    thread = _server_state["thread"]
+    return thread is not None and thread.is_alive()
 
 
 def _drain_queue():
@@ -305,6 +319,9 @@ def _drain_queue():
             reply = {"ok": False, "error": f"{type(error).__name__}: {error}"}
         try:
             conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+        except OSError as error:
+            # Raising here would unregister the timer and stop every later reply.
+            _log("error", f"reply not delivered: {error}")
         finally:
             conn.close()
     return 0.1  # re-arm the timer
@@ -328,8 +345,10 @@ def _accept_loop():
             except OSError:
                 break
             try:
+                # One silent client must not hold up every later one.
+                conn.settimeout(30)
                 header, payload = read_request(conn)
-            except (ValueError, OSError) as error:
+            except (ValueError, TypeError, OSError) as error:
                 _log("error", f"bad request dropped: {error}")
                 conn.close()
                 continue
@@ -338,6 +357,8 @@ def _accept_loop():
                 continue
             # bpy is main-thread only, so the actual work is handed to the timer.
             _server_state["queue"].append((conn, header, payload))
+    except OSError as error:
+        _log("error", f"cannot listen on {_server_state['port']}: {error}")
     finally:
         try:
             server.close()
@@ -351,7 +372,7 @@ def start_server(port=DEFAULT_PORT):
     import bpy
     import threading
 
-    if _server_state["thread"] is not None:
+    if is_running():
         return
     _server_state.update(port=port, stop=False)
     thread = threading.Thread(target=_accept_loop, daemon=True)
