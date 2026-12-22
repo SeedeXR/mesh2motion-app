@@ -445,7 +445,7 @@ function renderInspector(step: StepDef): string {
   const missingMotion =
     model.motion_not_carried > 0
       ? `<p class="warn"><i data-lucide="alert-triangle" width="14" height="14" aria-hidden="true"></i>
-           Some of its animation is not carried: extra layers or facial shapes.</p>`
+           Some of its animation is not carried: extra layers, facial shapes or very long easing.</p>`
       : ''
 
   return `${button}

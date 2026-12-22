@@ -939,11 +939,41 @@ fn an_axis_with_no_keys_rests() {
 
 #[test]
 fn a_part_shrinking_to_nothing_does_not_spin() {
-    let turned = "P: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",0,0,90";
-    let nodes = [("S", "Lcl Scaling", [("0,1", "1,0"); 3])];
-    let document = clip_on("", turned, &nodes);
-    assert_eq!(keys(&document, glb::Path::Scale)[1], [0.0; 3]);
-    assert!(keys(&document, glb::Path::Rotation).is_empty());
+    for (x, y) in [
+        ("1,0", "1,0"),
+        ("1,0", "-1,0"),
+        ("-1,0", "1,0"),
+        ("1,1", "-1,0"),
+    ] {
+        let (at_x, at_y) = (x.split(',').next().unwrap(), y.split(',').next().unwrap());
+        let rest = format!(
+            "P: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",0,0,90\n\
+             P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",{at_x},{at_y},1"
+        );
+        let nodes = [("S", "Lcl Scaling", [("0,1", x), ("0,1", y), ("0,1", "1,0")])];
+        let document = clip_on("", &rest, &nodes);
+        assert_eq!(keys(&document, glb::Path::Scale)[1][1], 0.0);
+        let turns = keys(&document, glb::Path::Rotation);
+        assert!(turns.is_empty(), "scaled {x} by {y}: {turns:?}");
+    }
+}
+
+/// A clip opens on the first key that shows, not on one that drives nothing.
+#[test]
+fn a_curve_on_nothing_does_not_delay_the_clip() {
+    let bone = "Model: 1, \"Model::root\", \"LimbNode\" {\n}\n";
+    let objects = [
+        bone,
+        TAKE,
+        &curves(200, "T", [("10,12", "0,8"); 3], ""),
+        &curves(300, "T", [("0,1", "0,8"); 3], ""),
+    ]
+    .concat();
+    let mut connections = vec![(1, 0, ""), (101, 100, "")];
+    connections.extend(driven(200, 101, 1, "Lcl Translation"));
+    connections.extend(driven(300, 101, 999, "Lcl Translation"));
+    let document = ascii(&objects, &connections, "");
+    assert_eq!(document.clips[0].duration, 2.0);
 }
 
 #[test]

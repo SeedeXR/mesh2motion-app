@@ -60,9 +60,9 @@ const MAX_KEYS_PER_CURVE: usize = 262_144;
 /// adjacent keys, which is already far past anything an animation contains.
 const MAX_SUBDIVISION: usize = 1024;
 
-/// Most keys one scene may gain from [`pieces`]. Hours of eased animation, and far
-/// from what a crafted file could otherwise ask for.
-pub(crate) const MAX_ADDED_KEYS: usize = 1 << 20;
+/// Most keys one scene may gain from [`pieces`]: about five minutes of a hundred
+/// joints eased on every axis, or 128 MB. A crafted file could ask for 11 GB.
+pub(crate) const MAX_ADDED_KEYS: usize = 1 << 23;
 
 /// FBX counts time in units of 1/46186158000 of a second.
 ///
@@ -156,6 +156,8 @@ pub struct AnimationReport {
     /// The step count comes from a degree delta in the file, so it is bounded
     /// rather than trusted.
     pub subdivisions_capped: usize,
+    /// One if [`MAX_ADDED_KEYS`] ran out, leaving later eased curves straight.
+    pub easing_cut_short: usize,
     /// Animation layers beyond the first in a stack, which are not applied.
     ///
     /// FBX allows a stack to blend several layers; the legacy takes the first
@@ -438,8 +440,7 @@ fn between_keys(
         };
         let gap = end - start;
         let flag = flags.get(attribute).copied().unwrap_or(0);
-        if flag & CONSTANT != 0 && gap > STEP && *budget > 0 {
-            *budget -= 1;
+        if flag & CONSTANT != 0 && gap > STEP {
             add(end - STEP, from);
         } else if flag & CUBIC != 0 {
             let slope = |k| slopes.get(attribute * 4 + k).copied().unwrap_or(0.0) * gap;
@@ -470,6 +471,7 @@ fn curve_nodes(scene: &Scene, report: &mut AnimationReport) -> HashMap<i64, Curv
     for curve in scene.objects_of_kind("AnimationCurve") {
         attach_curve(curve, scene, &mut nodes, &mut budget, report);
     }
+    report.easing_cut_short = usize::from(budget == 0);
     nodes
 }
 
@@ -482,23 +484,8 @@ fn layer_tracks(
     rebase: bool,
     report: &mut AnimationReport,
 ) -> Vec<Track> {
-    // Taken off while times are still `f64`: ten hours into a timecode, an `f32`
-    // cannot tell a stepped key from the one it follows.
-    let children = scene.children_of(layer, Some("AnimationCurveNode"));
-    let curves = children.iter().filter_map(|id| nodes.get(id));
-    let curves = curves.flat_map(|node| node.axes.iter().flatten());
-    let first = curves
-        .flat_map(|c| &c.times)
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    let origin = if rebase && first.is_finite() {
-        first
-    } else {
-        0.0
-    };
-
-    let mut tracks = Vec::new();
-    for child in children {
+    let mut driven = Vec::new();
+    for child in scene.children_of(layer, Some("AnimationCurveNode")) {
         let Some(node) = nodes.get(&child) else {
             continue;
         };
@@ -523,6 +510,24 @@ fn layer_tracks(
             continue;
         };
 
+        driven.push((model_id, model, node));
+    }
+
+    // Taken off while times are still `f64`: ten hours into a timecode, an `f32`
+    // cannot tell a stepped key from the one it follows. Only keys that end up in
+    // a track count, or the clip would open on a wait for something not shown.
+    let curves = driven.iter().flat_map(|(_, _, n)| n.axes.iter().flatten());
+    let keys = curves.flat_map(|c| c.times.iter().zip(&c.values));
+    let usable = keys.filter(|(_, value)| value.is_finite());
+    let first = usable.fold(f64::INFINITY, |first, (&time, _)| first.min(time));
+    let origin = if rebase && first.is_finite() {
+        first
+    } else {
+        0.0
+    };
+
+    let mut tracks = Vec::new();
+    for (model_id, model, node) in driven {
         // Each curve node becomes its own track: the legacy keys its per-layer
         // table by the child's index, so a Model's T and R channels are
         // separate entries rather than being merged.

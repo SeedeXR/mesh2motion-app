@@ -345,6 +345,22 @@ fn read_channels(
         world: p.world,
     });
     let resting = transform::local_rotation(&model.transform);
+    let chain = |data: &transform::TransformData, turn: DMat4| {
+        // A parent resting at no scale has nothing to pass on, but may grow.
+        transform::generate_rotated(data, turn, parent)
+            .or_else(|| transform::generate_rotated(data, turn, None))
+            .unwrap_or(DMat4::IDENTITY)
+    };
+    // Which side of zero each axis is scaled on, for keys that sit at zero.
+    let mut sides: [f64; 3] = std::array::from_fn(|axis| {
+        let keyed = tracks[2]
+            .iter()
+            .flat_map(|t| t.values.iter().skip(axis).step_by(3));
+        let first = keyed.copied().find(|&v| v != 0.0);
+        first
+            .map_or(model.transform.scale[axis], f64::from)
+            .signum()
+    });
     let mut cursors = [0usize; 3];
     let mut keys: Vec<glb::Trs> = Vec::with_capacity(times.len());
     for &time in &times {
@@ -360,11 +376,21 @@ fn read_channels(
         if let Some([x, y, z, _]) = at(2) {
             data.scale = DVec3::new(x, y, z);
         }
-        // A parent resting at no scale has nothing to pass on, but may grow.
-        let local = transform::generate_rotated(&data, turn, parent)
-            .or_else(|| transform::generate_rotated(&data, turn, None))
-            .unwrap_or(DMat4::IDENTITY);
-        let mut key = node_transform(local, turn, parent.is_none(), to_gltf);
+        let mut key = node_transform(chain(&data, turn), turn, parent.is_none(), to_gltf);
+        // Scaled to nothing, a mirrored part forgets it was mirrored, and would flip
+        // on the way there. A hair of scale on the same side keeps its direction.
+        let mut solid = data;
+        for (axis, side) in sides.iter_mut().enumerate() {
+            if data.scale[axis] == 0.0 {
+                solid.scale[axis] = *side * 1e-6;
+            } else {
+                *side = data.scale[axis].signum();
+            }
+        }
+        if solid.scale != data.scale {
+            let solid = chain(&solid, turn);
+            key.rotation = node_transform(solid, turn, parent.is_none(), to_gltf).rotation;
+        }
         // Neighbouring turns on one side, or a player takes the long way round.
         let turn = glam::Quat::from_array(key.rotation);
         let before = keys
