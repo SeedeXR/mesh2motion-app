@@ -212,8 +212,7 @@ fn binding_produces_valid_weights_matching_the_source_influences() {
         }
 
         let mut compared = 0usize;
-        for corner in 0..mesh.vertex_count() {
-            let source = mesh.vertex_source[corner];
+        for (corner, &source) in mesh.vertex_source.iter().enumerate() {
             let mut want: Vec<(u16, f64)> = expected.get(&source).cloned().unwrap_or_default();
             let total: f64 = want.iter().map(|(_, w)| w).sum();
             for e in want.iter_mut() {
