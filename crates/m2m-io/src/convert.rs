@@ -254,22 +254,30 @@ impl BindPose {
     ///
     /// `Transform` takes the mesh into the bone, so `TransformLink * Transform` is
     /// the mesh, and the same one for every cluster. Measured on the Mixamo and
-    /// MakeHuman rigs, whose 324 clusters all agree.
+    /// MakeHuman rigs, whose 324 clusters all agree. Failing that, a file may have
+    /// stored the mesh itself, as the SDK's API hands it out.
     fn of(source: &skin::Skin) -> Option<Self> {
-        let mut meshes = source
-            .clusters
-            .iter()
-            .map(|c| c.transform_link * c.transform);
-        let mesh = meshes.next()?;
-        let slack = 1e-3 * mesh.w_axis.length().max(1.0);
-        let known = source.report.matrices_defaulted == 0
-            && mesh.is_finite()
-            && meshes.all(|other| other.abs_diff_eq(mesh, slack));
-        known.then(|| Self {
+        let agreed = |mesh_of: fn(&skin::Cluster) -> DMat4| {
+            let mesh = mesh_of(source.clusters.first()?);
+            let slack = 1e-3 * mesh.w_axis.length().max(1.0);
+            let agree = |c| mesh_of(c).abs_diff_eq(mesh, slack);
+            (mesh.is_finite() && source.clusters.iter().all(agree)).then_some(mesh)
+        };
+        let mesh =
+            agreed(|c| c.transform_link * c.transform).or_else(|| agreed(|c| c.transform))?;
+        (source.report.matrices_defaulted == 0).then(|| Self {
             bones: source.clusters.iter().map(|c| c.transform_link).collect(),
             mesh,
         })
     }
+}
+
+/// Whether a matrix only moves and turns.
+fn is_rigid(m: &DMat4) -> bool {
+    m.is_finite()
+        && [m.x_axis, m.y_axis, m.z_axis]
+            .iter()
+            .all(|axis| (axis.length() - 1.0).abs() < 0.01)
 }
 
 /// Moves each skinned mesh to the pose its bones are in.
@@ -288,7 +296,8 @@ fn pose_meshes(document: &mut glb::Document, binds: &[Option<BindPose>], to_gltf
         .skins
         .iter()
         .zip(binds)
-        .map(|(skin, bind)| {
+        .enumerate()
+        .map(|(index, (skin, bind))| {
             let bind = bind.as_ref()?;
             let moves: Vec<DMat4> = skin
                 .joints
@@ -296,16 +305,18 @@ fn pose_meshes(document: &mut glb::Document, binds: &[Option<BindPose>], to_gltf
                 .zip(&bind.bones)
                 .map(|(&joint, link)| world[joint].as_dmat4() * (to_gltf * *link).inverse())
                 .collect();
-            let rigid = |m: &DMat4| {
-                m.is_finite()
-                    && [m.x_axis, m.y_axis, m.z_axis]
-                        .iter()
-                        .all(|a| (a.length() - 1.0).abs() < 0.01)
-            };
             // A hundredth of a degree or a tenth of a millimetre is rounding.
             let posed = moves.iter().any(|m| !m.abs_diff_eq(DMat4::IDENTITY, 1e-4));
-            let mesh = to_gltf * bind.mesh;
-            (posed && moves.iter().all(rigid)).then(|| moves.iter().map(|m| *m * mesh).collect())
+            // Its node's place stands in for a bind in some other unit.
+            let node = document.nodes.iter().position(|n| n.skin == Some(index))?;
+            let place = world[node].as_dmat4();
+            let bound = to_gltf * bind.mesh;
+            let mesh = if is_rigid(&(place * bound.inverse())) {
+                bound
+            } else {
+                place
+            };
+            (posed && moves.iter().all(is_rigid)).then(|| moves.iter().map(|m| *m * mesh).collect())
         })
         .collect();
 

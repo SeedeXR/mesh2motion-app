@@ -826,8 +826,9 @@ fn image_content(path: &Path) -> Result<Value, String> {
     Ok(json!({ "type": "image", "data": data, "mimeType": "image/png" }))
 }
 
-/// Up to `n` evenly-spaced items across `items` (endpoints included), so a long
-/// frame sequence can be previewed with a handful of images.
+/// Up to `n` evenly-spaced items across `items`, so a long frame sequence can be
+/// previewed with a handful of images. The middle of each stretch, because that is
+/// what `m2m_bridge::sample_video_frames` takes and the two are laid side by side.
 fn sample_evenly(items: &[PathBuf], n: usize) -> Vec<PathBuf> {
     if items.is_empty() || n == 0 {
         return Vec::new();
@@ -836,7 +837,7 @@ fn sample_evenly(items: &[PathBuf], n: usize) -> Vec<PathBuf> {
         return items.to_vec();
     }
     (0..n)
-        .map(|i| items[i * (items.len() - 1) / (n - 1).max(1)].clone())
+        .map(|i| items[(2 * i + 1) * items.len() / (2 * n)].clone())
         .collect()
 }
 
@@ -1093,7 +1094,7 @@ mod tests {
             .collect();
         let five = sample_evenly(&paths, 5);
         assert_eq!(five.len(), 5);
-        assert_eq!(five.first(), Some(&paths[0]), "endpoints included");
+        assert_eq!(five.first(), Some(&paths[1]), "the middle of each fifth");
         assert_eq!(five.last(), Some(&paths[9]));
         assert_eq!(sample_evenly(&paths[..3], 5).len(), 3, "fewer than n → all");
         assert!(sample_evenly(&[], 5).is_empty());

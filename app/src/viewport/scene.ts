@@ -1229,7 +1229,11 @@ export function createViewport(): Viewport {
       scene.add(model)
       if (contents.bones > 0) {
         importedSkeleton = importedBoneMesh(model)
-        if (importedSkeleton !== null) model.add(importedSkeleton)
+        if (importedSkeleton !== null) {
+          // A slow load can finish after the rig or the markers took its place.
+          importedSkeleton.visible = fittedSkeleton === null && markerHandlers === null
+          model.add(importedSkeleton)
+        }
       }
 
       // Size the drawing buffer to the canvas now, rather than waiting for the

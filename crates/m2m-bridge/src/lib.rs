@@ -441,7 +441,7 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// The samples span the video: the first is its start, the last its end.
+    /// The samples span the video, a half from each side of the cut.
     #[test]
     fn reference_frames_span_the_whole_video() {
         let progress = "time=00:00:01.00 speed=1x\rframe=9 time=00:01:02.50 speed=1x";

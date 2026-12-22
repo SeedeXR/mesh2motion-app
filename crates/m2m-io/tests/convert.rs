@@ -656,6 +656,38 @@ fn a_moved_or_unrecorded_bind_leaves_the_mesh_alone() {
     }
 }
 
+/// MakeHuman's habit: the bind says the mesh was unscaled, its node says otherwise.
+/// Posing must not shrink it.
+#[test]
+fn a_posed_mesh_keeps_the_scale_of_its_node() {
+    let scaled = "P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",100,100,100";
+    let bone = "Model: 3, \"Model::arm\", \"LimbNode\" {\nProperties70:  {\n\
+                P: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",0,0,90\n}\n}\n";
+    let identity = "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1";
+    let skin = format!(
+        "Deformer: 4, \"Deformer::skin\", \"Skin\" {{\n}}\n\
+         Deformer: 5, \"SubDeformer::arm\", \"Cluster\" {{\n\
+         Indexes: *4 {{\na: 0,1,2,3\n}}\nWeights: *4 {{\na: 1,1,1,1\n}}\n\
+         Transform: *16 {{\na: {identity}\n}}\nTransformLink: *16 {{\na: {identity}\n}}\n}}\n"
+    );
+    let connections = [
+        DRAWN[0],
+        DRAWN[1],
+        (3, 0, ""),
+        (4, 2, ""),
+        (5, 4, ""),
+        (3, 5, ""),
+    ];
+    let document = ascii(&(triangle(scaled, "") + bone + &skin), &connections, "");
+    let points = placed(&document);
+    assert!(
+        points
+            .iter()
+            .any(|p| p.distance(glam::Vec3::Y * 100.0) < 1e-2),
+        "{points:?}"
+    );
+}
+
 /// Found by fuzzing: the plain geometry took the skinned one's skin.
 #[test]
 fn two_geometries_on_one_model_do_not_share_a_skin() {
