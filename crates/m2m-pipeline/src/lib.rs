@@ -714,24 +714,13 @@ fn authored_weights(
         });
     }
 
-    // node index -> bone slot, in the order `skeleton_from_import` used (`skins[0]`).
-    let slot_of_node: std::collections::HashMap<usize, usize> = document
-        .skins
-        .first()
-        .map(|skin| {
-            skin.joints
-                .iter()
-                .enumerate()
-                .map(|(slot, &node)| (node, slot))
-                .collect()
-        })
-        .unwrap_or_default();
+    // The same reading `skeleton_from_import` made, so the slots agree.
+    let rig = read_rig(document, "the imported model")?;
 
     let vertex_count = mesh.positions.len();
     let mut weights = m2m_core::skinning::SkinWeights::zeroed(vertex_count);
     let mut used_bones = std::collections::HashSet::new();
     let mut histogram = [0usize; MAX_INFLUENCES];
-    let mut unweighted = 0usize;
 
     // `mesh_of` appends primitives in order; walk the same order so vertex v of a
     // primitive lands at `base + v` in the merged mesh.
@@ -746,9 +735,15 @@ fn authored_weights(
         let has_influences = primitive.joints.len() >= pv * MAX_INFLUENCES
             && primitive.weights.len() >= pv * MAX_INFLUENCES;
 
+        // A mesh with no skin of its own (eyes, a sword) rides the joint it is
+        // parented to. With nothing to ride it goes to the root, marked as a guess.
+        let rigid = primitive
+            .node
+            .and_then(|n| rig.bone_over.get(n).copied().flatten());
+
         for v in 0..pv {
             // This vertex's non-zero influences, remapped from the primitive's own
-            // skin slots to `skins[0]` bone slots.
+            // skin slots to bone slots.
             let mut influences: Vec<(u16, f32)> = Vec::with_capacity(MAX_INFLUENCES);
             if let (Some(skin), true) = (skin, has_influences) {
                 for i in 0..MAX_INFLUENCES {
@@ -760,8 +755,8 @@ fn authored_weights(
                     let Some(&node) = skin.joints.get(local) else {
                         continue;
                     };
-                    let Some(&bone) = slot_of_node.get(&node) else {
-                        continue; // an influence onto a joint outside skins[0] is dropped
+                    let Some(&bone) = rig.bone_of_node.get(&node) else {
+                        continue;
                     };
                     match influences.iter_mut().find(|(b, _)| *b as usize == bone) {
                         Some((_, acc)) => *acc += w,
@@ -772,10 +767,12 @@ fn authored_weights(
 
             let total: f32 = influences.iter().map(|(_, w)| *w).sum();
             if total <= 0.0 {
-                unweighted += 1;
-                weights.fallback_vertices.push((base + v) as u32);
-                continue;
+                if skin.is_some() || rigid.is_none() {
+                    weights.fallback_vertices.push((base + v) as u32);
+                }
+                influences = vec![(rigid.unwrap_or(0) as u16, 1.0)];
             }
+            let total = if total <= 0.0 { 1.0 } else { total };
             // influences.len() is 1..=MAX_INFLUENCES (the source has at most four
             // non-zero, and merging duplicates only shrinks it).
             if let Some(slot) = histogram.get_mut(influences.len() - 1) {
@@ -791,17 +788,13 @@ fn authored_weights(
         base += pv;
     }
 
-    // ponytail: an influence onto a joint outside `skins[0]` is dropped and the
-    // rest renormalised; a genuine multi-armature file would need a merged bone
-    // list, but `skeleton_from_import` already takes only `skins[0]`, so this
-    // stays consistent with the skeleton the user is animating.
     let report = BindReport {
         vertices: vertex_count,
         weighted_bones: used_bones.len(),
         excluded_bones: skeleton.bones.len().saturating_sub(used_bones.len()),
         fallback_vertices: weights.fallback_vertices.len(),
         influence_histogram: histogram,
-        unweighted_vertices: unweighted,
+        unweighted_vertices: 0,
     };
     Ok((mesh, weights, report))
 }
@@ -1468,18 +1461,13 @@ pub fn export_glb(
     }
 
     let document = m2m_io::glb::read(model)?;
-    let mesh_node_world = document
-        .primitives
-        .iter()
-        .find_map(|p| p.node)
-        .and_then(|n| document.world_transforms().get(n).copied())
-        .unwrap_or(glam::Mat4::IDENTITY);
-    let bones = graft_bones(skeleton, mesh_node_world);
+    let bones = graft_bones(skeleton);
     let per_primitive = per_primitive_skins(&document, &weights)?;
     let animation = clip.as_ref().map(graft_animation_of);
     Ok(m2m_io::glb::graft::graft_skin(
         model,
         &bones,
+        &document.world_transforms(),
         &per_primitive,
         animation.as_ref(),
     )?)
@@ -1488,15 +1476,7 @@ pub fn export_glb(
 /// The skeleton as grafting bones: local rest transform and inverse bind matrix
 /// per bone, composed exactly as [`rigged_document`] does so a grafted export
 /// binds identically to a rebuilt one.
-///
-/// The inverse bind folds in the mesh node's world transform, so a mesh that
-/// keeps its original (possibly transformed) node still binds at the rest pose:
-/// `jointWorld * IBM = meshNodeWorld` at bind, and for the common identity mesh
-/// node this is just `jointWorld⁻¹`.
-fn graft_bones(
-    skeleton: &FittedSkeleton,
-    mesh_node_world: glam::Mat4,
-) -> Vec<m2m_io::glb::graft::GraftBone> {
+fn graft_bones(skeleton: &FittedSkeleton) -> Vec<m2m_io::glb::graft::GraftBone> {
     let position = |index: usize| {
         skeleton
             .positions
@@ -1514,9 +1494,8 @@ fn graft_bones(
             };
             let inverse_bind =
                 (glam::Mat4::from_rotation_translation(world_rotation[bone], position(bone))
-                    .inverse()
-                    * mesh_node_world)
-                    .to_cols_array();
+                    .inverse())
+                .to_cols_array();
             m2m_io::glb::graft::GraftBone {
                 name: skeleton.bones[bone].clone(),
                 parent,
@@ -1621,13 +1600,132 @@ pub fn library_clips(library: &[u8]) -> Result<Vec<ClipSummary>, RigError> {
         .collect())
 }
 
-/// A rig read into the pieces retargeting needs.
-struct RetargetSource {
+/// A document's skeleton, however its nodes are arranged.
+///
+/// The one reading of a rig: templates, libraries and imports all come through
+/// here, so they agree on bone order, parents and frames.
+struct Rig {
+    /// Bones parents-first, at their world rest positions.
     skeleton: m2m_rig::automap::Skeleton,
+    /// Rest rotations relative to the parent **bone** (to the world for a root).
+    ///
+    /// Not simply the node's own rotation: exporters hang a skeleton under a
+    /// node turned 90 degrees (the crow, elephant, giraffe and leopard rigs all
+    /// do), and dropping that turn sends every clip about the wrong axis.
     rotations: m2m_rig::retarget::RestRotations,
-    translations: m2m_rig::retarget::RestTranslations,
-    /// Bone index for each node, so a channel can be pointed at a bone.
+    /// The nodes that place each bone relative to its parent bone, topmost first
+    /// and ending in the bone's own node.
+    chains: Vec<Vec<usize>>,
+    /// For each bone, what turns the frame its topmost chain node sits in into
+    /// the parent bone's own (unscaled) frame.
+    frames: Vec<glam::Mat4>,
+    /// Bone index for each joint node.
     bone_of_node: std::collections::HashMap<usize, usize>,
+    /// The bone each node hangs from, itself included, if any.
+    bone_over: Vec<Option<usize>>,
+}
+
+/// Reads every skin's joints as one skeleton.
+///
+/// A file may split one rig over several skins, each listing the bones its mesh
+/// uses in any order, so the first skin alone can miss bones and can name a
+/// child before its parent. File order is kept when it is already usable.
+fn read_rig(document: &m2m_io::glb::Document, name: &str) -> Result<Rig, RigError> {
+    let order = document.parents_first();
+    let mut rank = vec![0; document.nodes.len()];
+    for (position, &node) in order.iter().enumerate() {
+        rank[node] = position;
+    }
+
+    let mut bone_of_node = std::collections::HashMap::new();
+    let mut joints: Vec<usize> = Vec::new();
+    for &node in document.skins.iter().flat_map(|skin| &skin.joints) {
+        if node < document.nodes.len() && !bone_of_node.contains_key(&node) {
+            bone_of_node.insert(node, joints.len());
+            joints.push(node);
+        }
+    }
+    if joints.is_empty() {
+        return Err(RigError::NoSkin(name.to_owned()));
+    }
+
+    let parent_of = |node: usize| {
+        let parent = document.nodes[node].parent?;
+        (parent < rank.len() && rank[parent] < rank[node]).then_some(parent)
+    };
+    // The nearest joint at or above each node.
+    let mut joint_over: Vec<Option<usize>> = vec![None; document.nodes.len()];
+    let mut turned = vec![glam::Quat::IDENTITY; document.nodes.len()];
+    for &node in &order {
+        let parent = parent_of(node);
+        let local = glam::Quat::from_array(document.nodes[node].transform.rotation).normalize();
+        turned[node] = parent.map_or(local, |p| turned[p] * local);
+        joint_over[node] = if bone_of_node.contains_key(&node) {
+            Some(node)
+        } else {
+            parent.and_then(|p| joint_over[p])
+        };
+    }
+    let joint_above = |node: usize| parent_of(node).and_then(|p| joint_over[p]);
+
+    if joints
+        .iter()
+        .any(|&j| joint_above(j).is_some_and(|p| bone_of_node[&p] > bone_of_node[&j]))
+    {
+        joints.sort_unstable_by_key(|&j| rank[j]);
+        bone_of_node = joints.iter().enumerate().map(|(b, &j)| (j, b)).collect();
+    }
+
+    let world = document.world_transforms();
+    let position = |node: usize| world[node].transform_point3(glam::Vec3::ZERO);
+    let frames = joints
+        .iter()
+        .map(|&joint| {
+            joint_above(joint).map_or(glam::Mat4::IDENTITY, |p| {
+                glam::Mat4::from_rotation_translation(turned[p], position(p)).inverse() * world[p]
+            })
+        })
+        .collect();
+    let chains = joints
+        .iter()
+        .map(|&joint| {
+            let mut chain = vec![joint];
+            let mut above = parent_of(joint);
+            while let Some(node) = above.filter(|n| !bone_of_node.contains_key(n)) {
+                chain.push(node);
+                above = parent_of(node);
+            }
+            chain.reverse();
+            chain
+        })
+        .collect();
+
+    Ok(Rig {
+        skeleton: m2m_rig::automap::Skeleton {
+            names: joints
+                .iter()
+                .map(|&j| document.nodes[j].name.clone())
+                .collect(),
+            parents: joints
+                .iter()
+                .map(|&j| joint_above(j).map(|p| bone_of_node[&p]))
+                .collect(),
+            positions: joints.iter().map(|&j| position(j)).collect(),
+        },
+        rotations: m2m_rig::retarget::RestRotations {
+            local: joints
+                .iter()
+                .map(|&j| joint_above(j).map_or(turned[j], |p| turned[p].inverse() * turned[j]))
+                .collect(),
+        },
+        chains,
+        frames,
+        bone_over: joint_over
+            .iter()
+            .map(|joint| joint.map(|j| bone_of_node[&j]))
+            .collect(),
+        bone_of_node,
+    })
 }
 
 /// Builds a [`FittedSkeleton`] from a model's OWN embedded rig, so an
@@ -1643,41 +1741,21 @@ struct RetargetSource {
 /// The model fails to read, or it carries no skin (nothing to animate).
 pub fn skeleton_from_import(model: &[u8]) -> Result<FittedSkeleton, RigError> {
     let document = m2m_io::import::load(model)?;
-    let skin = document
-        .skins
-        .first()
-        .ok_or_else(|| RigError::NoSkin("the imported model".to_owned()))?;
-    let world = document.world_transforms();
-    let slot_of_node: std::collections::HashMap<usize, usize> = skin
-        .joints
-        .iter()
-        .enumerate()
-        .map(|(slot, &node)| (node, slot))
-        .collect();
+    let rig = read_rig(&document, "the imported model")?;
     Ok(FittedSkeleton {
-        bones: skin
-            .joints
+        bones: rig.skeleton.names,
+        parents: rig.skeleton.parents,
+        positions: rig
+            .skeleton
+            .positions
             .iter()
-            .map(|&j| document.nodes[j].name.clone())
+            .map(glam::Vec3::to_array)
             .collect(),
-        parents: skin
-            .joints
+        rotations: rig
+            .rotations
+            .local
             .iter()
-            .map(|&j| {
-                document.nodes[j]
-                    .parent
-                    .and_then(|p| slot_of_node.get(&p).copied())
-            })
-            .collect(),
-        positions: skin
-            .joints
-            .iter()
-            .map(|&j| world[j].transform_point3(glam::Vec3::ZERO).to_array())
-            .collect(),
-        rotations: skin
-            .joints
-            .iter()
-            .map(|&j| document.nodes[j].transform.rotation)
+            .map(glam::Quat::to_array)
             .collect(),
         scale: 1.0,
         pose: "other".to_owned(),
@@ -1702,58 +1780,104 @@ fn known_rigs() -> Vec<m2m_rig::automap::KnownRig> {
         .collect()
 }
 
-/// Reads a library's own rig: names, parents, positions and rest pose.
-fn retarget_source(document: &m2m_io::glb::Document) -> Result<RetargetSource, RigError> {
-    let skin = document
-        .skins
-        .first()
-        .ok_or_else(|| RigError::NoSkin("the animation library".to_owned()))?;
-    let world = document.world_transforms();
-    let slot_of_node: std::collections::HashMap<usize, usize> = skin
-        .joints
-        .iter()
-        .enumerate()
-        .map(|(slot, &node)| (node, slot))
-        .collect();
+/// A clip's keys as bone tracks, in the frames [`Rig`] rests its bones in.
+///
+/// Evaluates every node between a bone and its parent bone, not just the bone's
+/// own: most libraries put a turning clip's turn, and its travel, on the armature
+/// node above the root, and reading joints alone made `fox_turn_left` run straight.
+///
+/// Scale keys are not read. No shipped clip scales a bone.
+fn bone_tracks(
+    document: &m2m_io::glb::Document,
+    rig: &Rig,
+    clip: &m2m_io::glb::Clip,
+) -> (
+    Vec<m2m_rig::retarget::RotationTrack>,
+    Vec<m2m_rig::retarget::TranslationTrack>,
+) {
+    use m2m_io::glb::Path;
+    use m2m_rig::retarget::{sample, RotationTrack, TranslationTrack};
 
-    Ok(RetargetSource {
-        skeleton: m2m_rig::automap::Skeleton {
-            names: skin
-                .joints
-                .iter()
-                .map(|&j| document.nodes[j].name.clone())
-                .collect(),
-            parents: skin
-                .joints
-                .iter()
-                .map(|&j| {
-                    document.nodes[j]
-                        .parent
-                        .and_then(|p| slot_of_node.get(&p).copied())
-                })
-                .collect(),
-            positions: skin
-                .joints
-                .iter()
-                .map(|&j| world[j].transform_point3(glam::Vec3::ZERO))
-                .collect(),
-        },
-        rotations: m2m_rig::retarget::RestRotations {
-            local: skin
-                .joints
-                .iter()
-                .map(|&j| glam::Quat::from_array(document.nodes[j].transform.rotation))
-                .collect(),
-        },
-        translations: m2m_rig::retarget::RestTranslations {
-            local: skin
-                .joints
-                .iter()
-                .map(|&j| glam::Vec3::from(document.nodes[j].transform.translation))
-                .collect(),
-        },
-        bone_of_node: slot_of_node,
-    })
+    let mut turns: std::collections::HashMap<usize, (&[f32], Vec<glam::Quat>)> = Default::default();
+    let mut moves: std::collections::HashMap<usize, (&[f32], Vec<glam::Vec3>)> = Default::default();
+    for channel in &clip.channels {
+        let node = channel.node;
+        match channel.path {
+            Path::Rotation => {
+                let keys = channel.values.chunks_exact(4).map(glam::Quat::from_slice);
+                turns.insert(node, (&channel.times, keys.collect()));
+            }
+            Path::Translation => {
+                let keys = channel.values.chunks_exact(3).map(glam::Vec3::from_slice);
+                moves.insert(node, (&channel.times, keys.collect()));
+            }
+            _ => {}
+        }
+    }
+
+    let (mut rotations, mut translations) = (Vec::new(), Vec::new());
+    for (bone, chain) in rig.chains.iter().enumerate() {
+        // Turning a node above the bone also moves the bone.
+        let above = &chain[..chain.len() - 1];
+        let turning = chain.iter().any(|n| turns.contains_key(n));
+        let moving = chain.iter().any(|n| moves.contains_key(n))
+            || above.iter().any(|n| turns.contains_key(n));
+        if !turning && !moving {
+            continue;
+        }
+        let mut times: Vec<f32> = chain
+            .iter()
+            .flat_map(|n| {
+                let turn = turns.get(n).map_or(&[][..], |(times, _)| times);
+                turn.iter()
+                    .chain(moves.get(n).map_or(&[][..], |(times, _)| times))
+            })
+            .copied()
+            .collect();
+        times.sort_by(f32::total_cmp);
+        times.dedup();
+
+        let (_, frame_turn, _) = rig.frames[bone].to_scale_rotation_translation();
+        let (mut turned, mut moved) = (Vec::new(), Vec::new());
+        for &time in &times {
+            let mut rotation = frame_turn;
+            let mut placed = rig.frames[bone];
+            for &node in chain {
+                let rest = &document.nodes[node].transform;
+                let turn = turns
+                    .get(&node)
+                    .and_then(|(times, keys)| sample(times, keys, time, |a, b, t| a.slerp(b, t)))
+                    .unwrap_or(glam::Quat::from_array(rest.rotation));
+                let shift = moves
+                    .get(&node)
+                    .and_then(|(times, keys)| sample(times, keys, time, |a, b, t| a.lerp(b, t)))
+                    .unwrap_or(glam::Vec3::from(rest.translation));
+                rotation *= turn;
+                placed *= glam::Mat4::from_scale_rotation_translation(
+                    glam::Vec3::from(rest.scale),
+                    turn,
+                    shift,
+                );
+            }
+            turned.push(rotation.normalize());
+            moved.push(placed.transform_point3(glam::Vec3::ZERO));
+        }
+        if turning {
+            rotations.push(RotationTrack {
+                bone,
+                times: times.clone(),
+                rotations: turned,
+            });
+        }
+        if moving {
+            translations.push(TranslationTrack {
+                bone,
+                times,
+                translations: moved,
+            });
+        }
+    }
+    (rotations, translations)
 }
 
 /// Moves one clip from a library onto a fitted skeleton.
@@ -1818,7 +1942,9 @@ fn clip_bone_mapping(
         .enumerate()
         .filter_map(|(bone, name)| target_of_name.get(name.as_str()).map(|&t| (bone, t)))
         .collect();
-    if mapping.len() * 2 < source.names.len() {
+    // Against the smaller rig: the hyena's library has 122 joints, most of them
+    // end markers, and its 42 shared names are nearly all of the rig's 44.
+    if mapping.len() * 2 < source.names.len().min(target.names.len()) {
         let rigs = known_rigs();
         let (mut auto, strategy) = m2m_rig::automap::map_bones_best(source, target, &rigs, 0.5);
         if let m2m_rig::automap::Strategy::Known(name) = &strategy {
@@ -1843,9 +1969,7 @@ fn retarget_clip(
     mirror: bool,
     arm_space: f32,
 ) -> Result<m2m_io::glb::Clip, RigError> {
-    use m2m_rig::retarget::{RotationTrack, TranslationTrack};
-
-    let source = retarget_source(library)?;
+    let source = read_rig(library, "the animation library")?;
     let clip = library
         .clips
         .iter()
@@ -1868,62 +1992,25 @@ fn retarget_clip(
             .map(|r| glam::Quat::from_array(*r))
             .collect(),
     };
-    // Rest bone offsets in each bone's PARENT-LOCAL frame — the same frame the
-    // source rig's node translations are in, and the frame the exported bone
-    // nodes expect. Using the raw world offset here instead double-rotates every
-    // offset at playback (the parent's rotation is applied to a value already in
-    // world space), which flings the mesh apart. Must match the node-local
-    // translation `graft_bones`/`rigged_document` write.
-    let world_rotation = world_rotations(skeleton);
-    let target_translations = m2m_rig::retarget::RestTranslations {
-        local: (0..skeleton.bones.len())
-            .map(|bone| {
-                let position = |i: usize| {
-                    skeleton
-                        .positions
-                        .get(i)
-                        .map_or(glam::Vec3::ZERO, |p| glam::Vec3::from(*p))
-                };
-                let parent = skeleton.parents.get(bone).copied().flatten();
-                let offset = position(bone) - parent.map_or(glam::Vec3::ZERO, position);
-                match parent {
-                    Some(parent) => world_rotation[parent].inverse() * offset,
-                    None => offset,
-                }
-            })
-            .collect(),
-    };
-
     // Source bone to target bone (see [`clip_bone_mapping`]).
     let mapping = clip_bone_mapping(&source.skeleton, &target);
 
-    let mut rotations = Vec::new();
-    let mut translations = Vec::new();
-    for channel in &clip.channels {
-        let Some(&bone) = source.bone_of_node.get(&channel.node) else {
-            continue;
-        };
-        match channel.path {
-            m2m_io::glb::Path::Rotation => rotations.push(RotationTrack {
-                bone,
-                times: channel.times.clone(),
-                rotations: channel
-                    .values
-                    .chunks_exact(4)
-                    .map(|q| glam::Quat::from_xyzw(q[0], q[1], q[2], q[3]))
-                    .collect(),
-            }),
-            m2m_io::glb::Path::Translation => translations.push(TranslationTrack {
-                bone,
-                times: channel.times.clone(),
-                translations: channel
-                    .values
-                    .chunks_exact(3)
-                    .map(|t| glam::Vec3::new(t[0], t[1], t[2]))
-                    .collect(),
-            }),
-            _ => {}
-        }
+    let (rotations, mut translations) = bone_tracks(library, &source, clip);
+    let mut moving = m2m_rig::retarget::Clip {
+        name: clip.name.clone(),
+        tracks: rotations,
+    };
+    let source_translations =
+        m2m_rig::retarget::RestTranslations::new(&source.skeleton, &source.rotations);
+    // Mirrored on the library's own skeleton, whose left and right are known,
+    // so it holds for a target whatever its bones are called.
+    if mirror {
+        moving = m2m_rig::retarget::mirror_clip(&source.skeleton, &source.rotations, &moving);
+        translations = m2m_rig::retarget::mirror_translations(
+            &source.skeleton,
+            &source_translations,
+            &translations,
+        );
     }
 
     let (moved, _) = m2m_rig::retarget::retarget(
@@ -1932,21 +2019,16 @@ fn retarget_clip(
         &target,
         &target_rotations,
         &mapping,
-        &m2m_rig::retarget::Clip {
-            name: clip.name.clone(),
-            tracks: rotations,
-        },
+        &moving,
     );
-    // Mirror left↔right across the sagittal plane when asked (the Mirror toggle).
-    let moved = if mirror {
-        m2m_rig::retarget::mirror_clip(&moved, &skeleton.bones)
-    } else {
-        moved
-    };
+    let arms = ["upperarm_l", "upperarm_r"].map(|arm| {
+        let bone = source.skeleton.names.iter().position(|n| n == arm)?;
+        mapping.get(&bone).copied()
+    });
     // Character Arm-Space: widen/narrow the arms around the neutral 50 (±30°).
     let angle = (arm_space - 50.0) / 50.0 * 30.0_f32.to_radians();
     let mut moved = if angle != 0.0 {
-        m2m_rig::retarget::spread_arms(&moved, &skeleton.bones, angle)
+        m2m_rig::retarget::spread_arms(&moved, &target, &target_rotations, arms, angle)
     } else {
         moved
     };
@@ -1955,12 +2037,12 @@ fn retarget_clip(
     // library clip's shoulder twist — transferred verbatim — spins the whole
     // upper arm about its length and collapses the shoulder ("candy-wrapper") on
     // high-arm poses. Strip the axial twist from the upper arm so it swings
-    // without spinning. The forearm is left alone — it genuinely needs its roll
+    // without spinning, and hand it to the forearm, which needs its roll
     // (folding, reaching) and does not drive the shoulder. Only the reuse path
     // needs this: a fitted template shares the library's rig (exact names, no
     // bridging) and its soft geodesic weights do not collapse.
     if skeleton.reuse_weights {
-        let world = world_rotation; // rest world rotation per bone, computed above
+        let world = world_rotations(skeleton);
         let position = |i: usize| {
             skeleton
                 .positions
@@ -1969,14 +2051,9 @@ fn retarget_clip(
         };
         // Target upper-arm bones (both sides), and each one's rest direction
         // toward its child in the parent's frame — the twist axis.
-        const ARMS: [&str; 2] = ["upperarm_l", "upperarm_r"];
-        let twist_axis: std::collections::HashMap<usize, glam::Vec3> = source
-            .skeleton
-            .names
-            .iter()
-            .enumerate()
-            .filter(|(_, name)| ARMS.contains(&name.as_str()))
-            .filter_map(|(src, _)| mapping.get(&src).copied())
+        let twist_axis: std::collections::HashMap<usize, glam::Vec3> = arms
+            .into_iter()
+            .flatten()
             .filter_map(|bone| {
                 let child =
                     (0..skeleton.bones.len()).find(|&c| skeleton.parents[c] == Some(bone))?;
@@ -1987,10 +2064,32 @@ fn retarget_clip(
                 (axis != glam::Vec3::ZERO).then_some((bone, axis))
             })
             .collect();
-        for track in moved.tracks.iter_mut() {
-            if let Some(&axis) = twist_axis.get(&track.bone) {
-                for q in track.rotations.iter_mut() {
-                    *q = swing_only(*q, axis);
+        for (&arm, &axis) in &twist_axis {
+            let Some(track) = moved.tracks.iter_mut().find(|t| t.bone == arm) else {
+                continue;
+            };
+            // Measured from rest: the arm's own rest roll is not a twist.
+            let rest = target_rotations.local[arm];
+            let untwist: Vec<glam::Quat> = track
+                .rotations
+                .iter_mut()
+                .map(|q| {
+                    let swung = swing_only(*q * rest.inverse(), axis) * rest;
+                    let removed = swung.inverse() * *q;
+                    *q = swung;
+                    removed
+                })
+                .collect();
+            // The forearm takes up what the arm gave away, or the elbow would
+            // bend in the wrong plane and the hand miss its mark. Every track of
+            // a retargeted clip shares one set of keys.
+            for child in moved
+                .tracks
+                .iter_mut()
+                .filter(|t| skeleton.parents[t.bone] == Some(arm))
+            {
+                for (q, removed) in child.rotations.iter_mut().zip(&untwist) {
+                    *q = (*removed * *q).normalize();
                 }
             }
         }
@@ -1998,8 +2097,9 @@ fn retarget_clip(
 
     let scale = m2m_rig::retarget::height_scale(&source.skeleton, &target);
     let moved_translations = m2m_rig::retarget::retarget_translations(
-        &source.translations,
-        &target_translations,
+        &source.skeleton,
+        &source_translations,
+        &m2m_rig::retarget::RestTranslations::new(&target, &target_rotations),
         &mapping,
         &translations,
         scale,
@@ -2566,16 +2666,6 @@ fn bone_segments(skeleton: &FittedSkeleton) -> Vec<m2m_core::geodesic::BoneSegme
         .collect()
 }
 
-/// A rig's joints as a rest pose, plus each joint's parent within the joint list.
-///
-/// A joint's parent is its parent **node**, looked up in the joint list. That
-/// is only correct while no rig puts a plain node in the middle of a bone
-/// chain, and all nine shipped rigs satisfy it — measured: the direct-parent
-/// rule and a full nearest-joint-ancestor walk agree on every joint of every
-/// rig, and each has exactly one root. The walk was written first and removed
-/// once the measurement showed it was untested defensive code;
-/// `every_rig_hangs_its_bones_directly_off_each_other` is what fails if a
-/// future asset breaks the assumption.
 /// A template rig read into the three things fitting and export need.
 struct TemplateRest {
     /// Bone names and their world rest positions.
@@ -2587,49 +2677,19 @@ struct TemplateRest {
 }
 
 fn rest_pose(document: &m2m_io::glb::Document, name: &str) -> Result<TemplateRest, RigError> {
-    let skin = document
-        .skins
-        .first()
-        .ok_or_else(|| RigError::NoSkin(name.to_owned()))?;
-    let world = document.world_transforms();
-
-    let mut joint_of = vec![None; document.nodes.len()];
-    for (slot, &node) in skin.joints.iter().enumerate() {
-        if let Some(entry) = joint_of.get_mut(node) {
-            *entry = Some(slot);
-        }
-    }
-
-    let parents = skin
-        .joints
-        .iter()
-        .map(|&node| {
-            let parent = document.nodes.get(node)?.parent?;
-            joint_of.get(parent).copied().flatten()
-        })
-        .collect();
-
-    let rest = RestPose {
-        bones: skin
-            .joints
-            .iter()
-            .filter_map(|&j| document.nodes.get(j).map(|n| n.name.clone()))
-            .collect(),
-        positions: skin
-            .joints
-            .iter()
-            .filter_map(|&j| world.get(j).map(|m| m.transform_point3(glam::Vec3::ZERO)))
-            .collect(),
-    };
-    let rotations = skin
-        .joints
-        .iter()
-        .filter_map(|&j| document.nodes.get(j).map(|n| n.transform.rotation))
-        .collect();
+    let rig = read_rig(document, name)?;
     Ok(TemplateRest {
-        rest,
-        parents,
-        rotations,
+        rest: RestPose {
+            bones: rig.skeleton.names,
+            positions: rig.skeleton.positions,
+        },
+        parents: rig.skeleton.parents,
+        rotations: rig
+            .rotations
+            .local
+            .iter()
+            .map(glam::Quat::to_array)
+            .collect(),
     })
 }
 
@@ -2745,6 +2805,282 @@ mod tests {
                 reused.influences(v).all(|(b, _)| (b as usize) < bones),
                 "vertex {v} names a bone out of range"
             );
+        }
+    }
+
+    /// World transforms of a document with one key of a clip applied.
+    fn posed(
+        document: &m2m_io::glb::Document,
+        clip: &m2m_io::glb::Clip,
+        at: f32,
+    ) -> Vec<glam::Mat4> {
+        let mut document = document.clone();
+        for channel in &clip.channels {
+            let next = channel
+                .times
+                .partition_point(|t| *t <= at)
+                .clamp(1, channel.times.len().max(2) - 1)
+                .min(channel.times.len() - 1);
+            let before = next.saturating_sub(1);
+            let span = (channel.times[next] - channel.times[before]).max(1e-6);
+            let t = ((at - channel.times[before]) / span).clamp(0.0, 1.0);
+            let node = &mut document.nodes[channel.node].transform;
+            match channel.path {
+                m2m_io::glb::Path::Rotation => {
+                    let key = |k: usize| glam::Quat::from_slice(&channel.values[k * 4..]);
+                    node.rotation = key(before).slerp(key(next), t).to_array();
+                }
+                m2m_io::glb::Path::Translation => {
+                    let key = |k: usize| glam::Vec3::from_slice(&channel.values[k * 3..]);
+                    node.translation = key(before).lerp(key(next), t).to_array();
+                }
+                _ => {}
+            }
+        }
+        document.world_transforms()
+    }
+
+    /// Every shipped creature moves as its own library plays it: same bones,
+    /// same world-space turn. The library file played directly is the reference,
+    /// so this does not depend on any of our frame conventions.
+    #[test]
+    fn every_creature_moves_the_way_its_library_plays() {
+        let check = |template: &m2m_rig::template::Template| {
+            let mut wrong = Vec::new();
+            let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/animations");
+            let library = super::library_names(&template.name)
+                .iter()
+                .find_map(|name| std::fs::read(format!("{directory}/{name}")).ok())
+                .expect("a library");
+            let rig =
+                m2m_io::glb::read(super::skeleton_bytes(&template.skeleton).unwrap()).unwrap();
+            let super::TemplateRest {
+                rest,
+                parents,
+                rotations,
+            } = super::rest_pose(&rig, &template.skeleton).unwrap();
+            let skeleton = super::FittedSkeleton {
+                bones: rest.bones.clone(),
+                parents,
+                positions: rest.positions.iter().map(|p| p.to_array()).collect(),
+                rotations,
+                scale: 1.0,
+                pose: "other".into(),
+                reuse_weights: false,
+            };
+            let source = m2m_io::glb::read(&library).unwrap();
+            for clip in source.clips.iter().take(20) {
+                let moved =
+                    super::retarget_clip(&source, &skeleton, &clip.name, false, 50.0).unwrap();
+                let out = super::rigged_document(
+                    &skeleton,
+                    &m2m_core::mesh::Mesh::default(),
+                    &m2m_core::skinning::SkinWeights::default(),
+                    Vec::new(),
+                    super::FbxShading::default(),
+                    vec![moved],
+                );
+                let turn =
+                    |document: &m2m_io::glb::Document, clip: &m2m_io::glb::Clip, bone: &str| {
+                        let node = document.nodes.iter().position(|n| n.name == bone)?;
+                        let rotation = |m: glam::Mat4| m.to_scale_rotation_translation().1;
+                        let rest = rotation(document.world_transforms()[node]);
+                        let now = rotation(posed(document, clip, clip.duration * 0.4)[node]);
+                        Some(now * rest.inverse())
+                    };
+                let (mut worst, mut largest) = ((0.0f32, String::new()), 0.0f32);
+                for bone in &skeleton.bones {
+                    let Some(wanted) = turn(&source, clip, bone) else {
+                        continue;
+                    };
+                    let got = turn(&out, &out.clips[0], bone).unwrap();
+                    largest = largest.max(wanted.angle_between(glam::Quat::IDENTITY));
+                    let off = got.angle_between(wanted);
+                    if off > worst.0 {
+                        worst = (off, bone.clone());
+                    }
+                }
+                if worst.0 > 0.02 {
+                    wrong.push(format!("{} / {}: {worst:?}", template.name, clip.name));
+                }
+            }
+            wrong
+        };
+        let templates = m2m_rig::template::all().expect("manifests");
+        let wrong: Vec<String> = std::thread::scope(|scope| {
+            let running: Vec<_> = templates
+                .iter()
+                .map(|template| scope.spawn(|| check(template)))
+                .collect();
+            running
+                .into_iter()
+                .flat_map(|thread| thread.join().expect("no panic"))
+                .collect()
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A Mixamo FBX spreads one rig over several skins, listed child-first.
+    #[test]
+    fn a_rig_split_over_skins_is_read_whole_and_exports() {
+        let bytes = model("test-files/retarget testing/mixamo-original-rig.fbx");
+        let document = m2m_io::import::load(&bytes).expect("reads");
+        let skeleton = super::skeleton_from_import(&bytes).expect("rigged");
+        for skin in &document.skins {
+            for &joint in &skin.joints {
+                assert!(skeleton.bones.contains(&document.nodes[joint].name));
+            }
+        }
+        super::check_bone_order(&skeleton).expect("parents first");
+        let library = library();
+        for mirror in [false, true] {
+            super::export_glb(
+                &bytes,
+                &skeleton,
+                2.0,
+                Some(super::Animation {
+                    library: &library,
+                    clip: "Chest_Open",
+                    mirror,
+                    arm_space: 50.0,
+                    options: super::ClipOptions::full(),
+                    skin: true,
+                }),
+            )
+            .expect("exports");
+        }
+    }
+
+    /// On an imported rig every limb must point where the library's does.
+    #[test]
+    fn an_imported_rigs_limbs_point_where_the_librarys_do() {
+        let bytes = model("test-files/retarget testing/mixamo-sample-rig.glb");
+        let skeleton = super::skeleton_from_import(&bytes).unwrap();
+        let source = m2m_io::glb::read(&library()).unwrap();
+        let rig = super::read_rig(&source, "library").unwrap();
+        let target = m2m_rig::automap::Skeleton {
+            names: skeleton.bones.clone(),
+            parents: skeleton.parents.clone(),
+            positions: skeleton
+                .positions
+                .iter()
+                .map(|p| glam::Vec3::from(*p))
+                .collect(),
+        };
+        let mapping = super::clip_bone_mapping(&rig.skeleton, &target);
+        for clip in source.clips.iter().take(12) {
+            let moved = super::retarget_clip(&source, &skeleton, &clip.name, false, 50.0).unwrap();
+            let out = super::rigged_document(
+                &skeleton,
+                &m2m_core::mesh::Mesh::default(),
+                &m2m_core::skinning::SkinWeights::default(),
+                Vec::new(),
+                super::FbxShading::default(),
+                vec![moved],
+            );
+            let at = clip.duration * 0.4;
+            let (theirs, ours) = (posed(&source, clip, at), posed(&out, &out.clips[0], at));
+            for (from, to) in [
+                ("upperarm_l", "lowerarm_l"),
+                ("lowerarm_l", "hand_l"),
+                ("upperarm_r", "lowerarm_r"),
+                ("lowerarm_r", "hand_r"),
+                ("thigh_l", "calf_l"),
+                ("calf_l", "foot_l"),
+            ] {
+                let bone = |n: &str| rig.skeleton.names.iter().position(|x| x == n).unwrap();
+                let node = |n: &str| source.nodes.iter().position(|x| x.name == n).unwrap();
+                let at = |m: &glam::Mat4| m.transform_point3(glam::Vec3::ZERO);
+                let wanted = (at(&theirs[node(to)]) - at(&theirs[node(from)])).normalize();
+                let got =
+                    (at(&ours[mapping[&bone(to)]]) - at(&ours[mapping[&bone(from)]])).normalize();
+                let off = wanted.angle_between(got).to_degrees();
+                assert!(off < 2.0, "{} {from}: {off} degrees off", clip.name);
+            }
+        }
+    }
+
+    /// Re-rigging a rigged GLB whose meshes sit under different nodes.
+    ///
+    /// Each mesh must stay where it was at rest, an unskinned prop must follow
+    /// the bone it hangs from, and nothing of the old rig may still drive it.
+    #[test]
+    fn regrafting_keeps_every_mesh_in_place_and_drops_the_old_rig() {
+        use m2m_io::glb::{Channel, Clip, Document, GlbReport, Node, Path, Primitive, Skin, Trs};
+        let node = |name: &str, parent, x: f32, skin| Node {
+            name: name.into(),
+            parent,
+            transform: Trs {
+                translation: [x, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+            },
+            skin,
+        };
+        let (positions, indices) = cube(glam::Vec3::ZERO, 1.0);
+        let vertices = positions.len() / 3;
+        let mesh = |mesh: usize, node: usize, influences: usize| Primitive {
+            mesh,
+            node: Some(node),
+            positions: positions.clone(),
+            normals: vec![],
+            uvs: vec![],
+            colors: vec![],
+            indices: indices.clone(),
+            joints: vec![0; influences * 4],
+            weights: [1.0, 0.0, 0.0, 0.0].repeat(influences),
+            material: None,
+        };
+        let bytes = m2m_io::glb::write(&Document {
+            nodes: vec![
+                node("hip", None, 0.0, None),
+                node("hand", Some(0), 2.0, None),
+                node("body", None, 0.0, Some(0)),
+                node("sword", Some(1), 0.5, None),
+            ],
+            primitives: vec![mesh(0, 2, vertices), mesh(1, 3, 0)],
+            materials: vec![],
+            skins: vec![Skin {
+                joints: vec![0, 1],
+                inverse_bind_matrices: vec![],
+            }],
+            clips: vec![Clip {
+                name: "old".into(),
+                duration: 1.0,
+                channels: vec![Channel {
+                    node: 1,
+                    path: Path::Rotation,
+                    times: vec![0.0, 1.0],
+                    values: [0.0, 0.0, 0.0, 1.0].repeat(2),
+                }],
+            }],
+            report: GlbReport::default(),
+        })
+        .expect("writes");
+
+        let skeleton = super::skeleton_from_import(&bytes).expect("rigged");
+        let before = super::mesh_of(&m2m_io::glb::read(&bytes).unwrap());
+        let out = super::export_glb(&bytes, &skeleton, 2.0, None).expect("exports");
+        let back = m2m_io::glb::read(&out).unwrap();
+        assert!(back.clips.is_empty(), "the old clip drives dead bones");
+        assert_eq!(back.skins.len(), 2, "two placements, two skins");
+
+        let world = back.world_transforms();
+        let mut at_rest = Vec::new();
+        for primitive in &back.primitives {
+            let skin = &back.skins[back.nodes[primitive.node.unwrap()].skin.unwrap()];
+            for (v, p) in primitive.positions.chunks_exact(3).enumerate() {
+                let slot = primitive.joints[v * 4] as usize;
+                let bone = &back.nodes[skin.joints[slot]].name;
+                assert_eq!(bone, if primitive.mesh == 0 { "hip" } else { "hand" });
+                let bind = glam::Mat4::from_cols_array(&skin.inverse_bind_matrices[slot]);
+                at_rest.push(
+                    (world[skin.joints[slot]] * bind).transform_point3(glam::Vec3::from_slice(p)),
+                );
+            }
+        }
+        for (now, was) in at_rest.iter().zip(&before.positions) {
+            assert!(now.distance(*was) < 1e-5, "{now} was {was}");
         }
     }
 
@@ -3967,7 +4303,7 @@ mod tests {
         // so a retarget that mangles everything fails this too.
         let library_document = m2m_io::glb::read(&library()).expect("reads");
         let skeleton = fit("human", &model("models/model-human.glb")).expect("fits");
-        let source = super::retarget_source(&library_document).expect("reads the rig");
+        let source = super::read_rig(&library_document, "library").expect("reads the rig");
 
         let bytes = super::export_glb(
             &model("models/model-human.glb"),
@@ -4081,7 +4417,7 @@ mod tests {
         // knowing rather than assuming in either direction.
         let library = m2m_io::glb::read(&library()).expect("reads");
         let skeleton = fit("human", &model("models/model-human.glb")).expect("fits");
-        let source = super::retarget_source(&library).expect("reads the rig");
+        let source = super::read_rig(&library, "library").expect("reads the rig");
 
         let differing = source
             .rotations

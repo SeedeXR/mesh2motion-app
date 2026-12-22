@@ -378,13 +378,18 @@ fn a_bones_local_rotation_has_its_parent_divided_out() {
 fn a_bone_that_does_not_move_keeps_the_targets_own_proportions() {
     use m2m_rig::retarget::{retarget_translations, RestTranslations, TranslationTrack};
 
-    let source_rest = RestTranslations {
-        local: vec![Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)],
+    let limb = |length: f32| Skeleton {
+        names: vec!["a".into(), "b".into()],
+        parents: vec![None, Some(0)],
+        positions: vec![Vec3::ZERO, Vec3::Y * length],
     };
+    let still = RestRotations {
+        local: vec![Quat::IDENTITY; 2],
+    };
+    let (source, target) = (limb(1.0), limb(0.5));
+    let source_rest = RestTranslations::new(&source, &still);
     // The target's limb is half as long: its proportions must survive.
-    let target_rest = RestTranslations {
-        local: vec![Vec3::ZERO, Vec3::new(0.0, 0.5, 0.0)],
-    };
+    let target_rest = RestTranslations::new(&target, &still);
     let tracks = vec![TranslationTrack {
         bone: 1,
         times: vec![0.0, 1.0],
@@ -393,7 +398,7 @@ fn a_bone_that_does_not_move_keeps_the_targets_own_proportions() {
     }];
     let mapping: HashMap<usize, usize> = [(1, 1)].into_iter().collect();
 
-    let out = retarget_translations(&source_rest, &target_rest, &mapping, &tracks, 1.0);
+    let out = retarget_translations(&source, &source_rest, &target_rest, &mapping, &tracks, 1.0);
     let track = out.iter().find(|t| t.bone == 1).expect("a track");
     for (index, at) in track.translations.iter().enumerate() {
         assert!(
@@ -410,12 +415,15 @@ fn a_bone_that_does_not_move_keeps_the_targets_own_proportions() {
 fn root_motion_is_scaled_by_the_height_ratio() {
     use m2m_rig::retarget::{retarget_translations, RestTranslations, TranslationTrack};
 
-    let source_rest = RestTranslations {
-        local: vec![Vec3::ZERO],
+    let root = Skeleton {
+        names: vec!["root".into()],
+        parents: vec![None],
+        positions: vec![Vec3::ZERO],
     };
-    let target_rest = RestTranslations {
-        local: vec![Vec3::ZERO],
+    let still = RestRotations {
+        local: vec![Quat::IDENTITY],
     };
+    let rest = RestTranslations::new(&root, &still);
     // The source's root walks one unit forward.
     let tracks = vec![TranslationTrack {
         bone: 0,
@@ -424,7 +432,7 @@ fn root_motion_is_scaled_by_the_height_ratio() {
     }];
     let mapping: HashMap<usize, usize> = [(0, 0)].into_iter().collect();
 
-    let out = retarget_translations(&source_rest, &target_rest, &mapping, &tracks, 2.0);
+    let out = retarget_translations(&root, &rest, &rest, &mapping, &tracks, 2.0);
     let track = &out[0];
     assert!(track.translations[0].distance(Vec3::ZERO) < 1e-6);
     assert!(
