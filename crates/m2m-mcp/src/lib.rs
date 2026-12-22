@@ -950,26 +950,15 @@ fn vec3_of(value: &Value, key: &str) -> Result<[f32; 3], String> {
     for (i, v) in a.iter().enumerate() {
         out[i] = v
             .as_f64()
-            .ok_or_else(|| format!("`{key}[{i}]` is not a number"))? as f32;
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("`{key}[{i}]` is not a usable number"))?;
     }
     Ok(out)
 }
 
 fn arg_vec3(args: &Value, key: &str) -> Result<[f32; 3], String> {
-    let a = args
-        .get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("missing required 3-number array `{key}`"))?;
-    if a.len() != 3 {
-        return Err(format!("`{key}` must have exactly 3 numbers"));
-    }
-    let mut out = [0.0f32; 3];
-    for (i, v) in a.iter().enumerate() {
-        out[i] = v
-            .as_f64()
-            .ok_or_else(|| format!("`{key}[{i}]` is not a number"))? as f32;
-    }
-    Ok(out)
+    vec3_of(args.get(key).unwrap_or(&Value::Null), key)
 }
 
 #[cfg(test)]

@@ -92,7 +92,8 @@ fn reoriented(rig_path: &str, manifest: &str, mesh_path: &str) -> (Rig, Vec<Quat
         positions: rig.positions.clone(),
     };
     let manifest = template(manifest);
-    let fitted = fit_template(&manifest, &rest, &mesh_of(mesh_path), 128).expect("fits");
+    let fitted =
+        fit_template(&manifest, &rest, &rig.parents, &mesh_of(mesh_path), 128).expect("fits");
     let aim = m2m_rig::orient::limb_aims(&manifest, &rig.bones);
     let new = pose_matched_local_rotations(
         &rig.parents,

@@ -63,7 +63,16 @@ fn fit_human(mesh_path: &str) -> Fitted {
     let human = template("human.json");
     let rest = rest_pose_of("rigs/rig-human.glb");
     let mesh = mesh_of(mesh_path);
-    fit_template(&human, &rest, &mesh, 128).expect("fits")
+    let document = m2m_io::glb::read(&asset("rigs/rig-human.glb")).expect("reads");
+    let joints = &document.skins[0].joints;
+    let parents: Vec<Option<usize>> = joints
+        .iter()
+        .map(|&j| {
+            let parent = document.nodes[j].parent?;
+            joints.iter().position(|&p| p == parent)
+        })
+        .collect();
+    fit_template(&human, &rest, &parents, &mesh, 128).expect("fits")
 }
 
 #[test]

@@ -56,8 +56,7 @@ pub struct Landmarks {
     /// Taken as the midpoint of the X extent rather than fitted, because every
     /// shipped model is modelled about its own centre and a fitted plane on a
     /// symmetric mesh returns the midpoint anyway. A mesh that is genuinely
-    /// asymmetric needs a real fit, and [`Landmarks::symmetry_error`] is what
-    /// says whether this one is.
+    /// asymmetric needs a real fit.
     pub symmetry_x: f32,
 }
 
@@ -93,57 +92,6 @@ impl Landmarks {
     /// Size along each axis.
     pub fn extent(&self) -> Vec3 {
         self.max - self.min
-    }
-
-    /// How badly the mesh disagrees with its own symmetry plane, as a fraction
-    /// of its width.
-    ///
-    /// Each vertex is mirrored across the plane and matched to the nearest
-    /// vertex on the other side; this is the mean of those distances. Zero for
-    /// a perfectly symmetric mesh. It is a *report*, not a gate: an asymmetric
-    /// animal is not a broken one, and the caller decides what to do about it.
-    ///
-    /// Costs a scan per vertex against a grid of the opposite side, so it is
-    /// not something to call in a loop.
-    pub fn symmetry_error(&self, mesh: &Mesh) -> f32 {
-        let width = self.extent().x;
-        if width <= f32::EPSILON || mesh.positions.is_empty() {
-            return 0.0;
-        }
-        // Bucket the right side by (y, z) so the mirror lookup is local rather
-        // than a scan of every vertex for every vertex.
-        let cell = width * 0.02;
-        let key = |p: Vec3| ((p.y / cell) as i32, (p.z / cell) as i32);
-        let mut right: std::collections::HashMap<(i32, i32), Vec<Vec3>> =
-            std::collections::HashMap::new();
-        for &p in &mesh.positions {
-            if p.x >= self.symmetry_x {
-                right.entry(key(p)).or_default().push(p);
-            }
-        }
-
-        let mut total = 0.0f32;
-        let mut counted = 0usize;
-        for &p in mesh.positions.iter().filter(|p| p.x < self.symmetry_x) {
-            let mirrored = Vec3::new(2.0 * self.symmetry_x - p.x, p.y, p.z);
-            let (ky, kz) = key(mirrored);
-            let mut best = f32::INFINITY;
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    for &q in right.get(&(ky + dy, kz + dz)).into_iter().flatten() {
-                        best = best.min(mirrored.distance_squared(q));
-                    }
-                }
-            }
-            if best.is_finite() {
-                total += best.sqrt();
-                counted += 1;
-            }
-        }
-        if counted == 0 {
-            return 0.0;
-        }
-        total / counted as f32 / width
     }
 }
 
@@ -321,14 +269,22 @@ impl Fitted {
 pub fn fit_template(
     template: &crate::template::Template,
     rest: &RestPose,
+    parents: &[Option<usize>],
     mesh: &Mesh,
     resolution: u32,
 ) -> Option<Fitted> {
     let landmarks = Landmarks::of(mesh)?;
-    let spine: Vec<String> = template
-        .of_kind(crate::template::ChainKind::Spine)
-        .flat_map(|chain| chain.bones.clone())
-        .collect();
+    let bones_of = |kind| {
+        template
+            .of_kind(kind)
+            .flat_map(|chain| chain.bones.iter().cloned())
+    };
+    let mut spine: Vec<String> = bones_of(crate::template::ChainKind::Spine).collect();
+    // One bone has no direction. The crow and the giraffe hang theirs straight
+    // off the root, so the root supplies the other end.
+    if spine.len() == 1 {
+        spine.splice(..0, bones_of(crate::template::ChainKind::Root).last());
+    }
 
     let axis = body_axis(rest, &spine)?;
     let mut fitted = fit_uniform(rest, &landmarks, &spine)?;
@@ -339,7 +295,7 @@ pub fn fit_template(
     // cast per joint. One grid, shared.
     let grid = VoxelGrid::build(mesh, resolution)?;
     snap_spine_into_mesh(&mut fitted, &grid, &spine, axis);
-    fit_limbs(&mut fitted, mesh, &grid, template);
+    fit_limbs(&mut fitted, parents, mesh, &grid, template);
 
     Some(fitted)
 }
@@ -422,6 +378,14 @@ pub fn fit_from_markers(
     let n = marked.len() as f32;
     let rest_mean = marked.iter().map(|&(i, _)| rest.positions[i]).sum::<Vec3>() / n;
     let target_mean = marked.iter().map(|&(_, t)| t).sum::<Vec3>() / n;
+    let rms = |points: &dyn Fn(usize) -> Vec3, mean: Vec3| {
+        let sum: f32 = (0..marked.len())
+            .map(|m| points(m).distance_squared(mean))
+            .sum();
+        (sum / n).sqrt()
+    };
+    let rest_spread = rms(&|m| rest.positions[marked[m].0], rest_mean);
+    let target_spread = rms(&|m| marked[m].1, target_mean);
     let y_span = |lo_hi: (f32, f32)| lo_hi.1 - lo_hi.0;
     let rest_span = y_span(
         marked
@@ -435,10 +399,16 @@ pub fn fit_from_markers(
             .map(|&(_, t)| t.y)
             .fold((f32::MAX, f32::MIN), |(lo, hi), y| (lo.min(y), hi.max(y))),
     );
-    if rest_span <= f32::EPSILON {
+    // A body lying along the ground (shark, snake) has no height to speak of among
+    // its markers, and a ratio of two near-zeros is noise: use their spread.
+    let scale = if rest_span > rest_spread {
+        target_span / rest_span
+    } else {
+        target_spread / rest_spread
+    };
+    if !scale.is_finite() || scale <= f32::EPSILON {
         return None;
     }
-    let scale = target_span / rest_span;
     let offset = target_mean - rest_mean * scale;
 
     let transformed: Vec<Vec3> = rest.positions.iter().map(|p| *p * scale + offset).collect();
@@ -514,7 +484,50 @@ pub fn fit_from_markers(
     if let Some(mesh) = mesh {
         ground_feet(&mut fitted, mesh, template, &marked_set);
     }
+    let leads: std::collections::HashSet<usize> = template
+        .chains
+        .iter()
+        .filter(|chain| chain.kind != crate::template::ChainKind::Digit)
+        .flat_map(|chain| &chain.bones)
+        .filter_map(|bone| index_of.get(bone.as_str()).copied())
+        .chain(marked_set)
+        .collect();
+    carry_followers(&mut fitted, rest, parents, &leads);
     Some(fitted)
+}
+
+/// Moves every bone that nothing placed along with the bone it hangs from.
+///
+/// Markers place limbs. A hand's fingers, and any bone no chain names, would
+/// otherwise keep the direction they rest in while the arm hangs down. Each takes
+/// the turn of the nearest placed bone (`leads`) above it.
+fn carry_followers(
+    fitted: &mut Fitted,
+    rest: &RestPose,
+    parents: &[Option<usize>],
+    leads: &std::collections::HashSet<usize>,
+) {
+    let parent_of = |bone: usize| parents.get(bone).copied().flatten();
+    // Where the uniform placement put a bone.
+    let (scale, offset) = (fitted.scale, fitted.offset);
+    let uniform = |bone: usize| rest.positions[bone] * scale + offset;
+
+    for bone in (0..rest.bones.len()).filter(|b| !leads.contains(b)) {
+        // Bounded, so a parent cycle ends the walk rather than looping.
+        let lead = std::iter::successors(parent_of(bone), |&b| parent_of(b))
+            .take(rest.bones.len())
+            .find(|b| leads.contains(b));
+        let Some(lead) = lead else { continue };
+        let mut carried = uniform(bone) - uniform(lead);
+        if let Some(above) = parent_of(lead) {
+            let was = uniform(lead) - uniform(above);
+            let now = fitted.positions[lead] - fitted.positions[above];
+            if let (Some(from), Some(to)) = (was.try_normalize(), now.try_normalize()) {
+                carried = glam::Quat::from_rotation_arc(from, to) * carried;
+            }
+        }
+        fitted.positions[bone] = fitted.positions[lead] + carried;
+    }
 }
 
 /// Stands the unmarked feet on the mesh's ground plane.
@@ -785,80 +798,6 @@ fn nearest_interior_in_slab(grid: &VoxelGrid, at: Vec3) -> Option<Vec3> {
     best.map(|(_, center)| center)
 }
 
-/// Which bone of a limb chain touches the ground, measured from the template's
-/// own rest pose.
-///
-/// **Measured, not derived from posture.** The first version of this picked a
-/// bone by counting back from the end of the chain, on the reasoning that a
-/// plantigrade sole contacts at the foot while an unguligrade hoof contacts at
-/// the very tip. Checking the three rest poses says otherwise: the lowest bone
-/// is the **last** bone in all of them — `ball_leaf_l` at y 0.012 for the human,
-/// `Back_Leg_Tip_L` at 0.027 for the fox, `back_leg_leaf_l` at 0.011 for the
-/// horse. The templates are authored standing on the ground, so the ground
-/// contact is a thing to look up rather than infer.
-///
-/// What posture *does* describe is how high the ankle rides, which is a real
-/// difference and a large one — see [`ankle_height`].
-///
-/// `None` for a chain with no bones, or whose bones are absent from the rest
-/// pose.
-pub fn ground_bone<'a>(chain: &'a crate::template::Chain, rest: &RestPose) -> Option<&'a str> {
-    chain
-        .bones
-        .iter()
-        .filter_map(|b| rest.position_of(b).map(|p| (b.as_str(), p.y)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(bone, _)| bone)
-}
-
-/// How high a limb's ankle rides, as a fraction of the rest pose's height.
-///
-/// This is what separates the three postures, and the separation is wide:
-/// measured on the shipped templates, a plantigrade human's ankle sits at 6% of
-/// its height, a digitigrade fox's at 21%, an unguligrade horse's at 32%. That
-/// is the geometry a fitter has to preserve when it puts a leg on a new mesh —
-/// grounding the toe is common to all three, but *where the ankle ends up* is
-/// not.
-///
-/// The ankle is taken as the chain's highest bone that still sits in the lower
-/// half of the limb's own span, which is what "the joint above the foot" means
-/// without depending on how many bones a species puts in its foot.
-///
-/// `None` when the chain has no posture, or too few bones in the rest pose.
-pub fn ankle_height(chain: &crate::template::Chain, rest: &RestPose) -> Option<f32> {
-    chain.posture?;
-    let heights: Vec<(usize, f32)> = chain
-        .bones
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| rest.position_of(b).map(|p| (i, p.y)))
-        .collect();
-    if heights.len() < 3 {
-        return None;
-    }
-    let (top, bottom) = (
-        heights
-            .iter()
-            .map(|(_, y)| *y)
-            .fold(f32::NEG_INFINITY, f32::max),
-        heights
-            .iter()
-            .map(|(_, y)| *y)
-            .fold(f32::INFINITY, f32::min),
-    );
-    let span = top - bottom;
-    if span <= f32::EPSILON {
-        return None;
-    }
-    let midpoint = bottom + span * 0.5;
-    let ankle = heights
-        .iter()
-        .filter(|(_, y)| *y <= midpoint)
-        .map(|(_, y)| *y)
-        .fold(f32::NEG_INFINITY, f32::max);
-    ankle.is_finite().then_some(ankle)
-}
-
 /// Swings a limb chain onto the limb the mesh actually has.
 ///
 /// The body fit scales the whole skeleton uniformly, which keeps a limb's
@@ -879,10 +818,15 @@ pub fn ankle_height(chain: &crate::template::Chain, rest: &RestPose) -> Option<f
 /// about the template's own direction. The cone matters: without it a left arm
 /// would happily pick the right foot, which is further away.
 ///
+/// Whatever hangs off the limb moves with it, and the reach is measured to the
+/// end of all of it: an arm chain stops at the hand while the mesh's arm stops at
+/// the fingertips, and matching one to the other put wrists on fingertips.
+///
 /// Does nothing when the mesh offers no vertex in the cone, when the chain has
 /// fewer than two bones, or when the template's own limb has no length.
 pub fn fit_limb(
     fitted: &mut Fitted,
+    parents: &[Option<usize>],
     mesh: &Mesh,
     grid: &VoxelGrid,
     chain: &crate::template::Chain,
@@ -916,6 +860,11 @@ pub fn fit_limb(
         return;
     }
     let direction = reach.normalize();
+    let hanging = hanging_from(fitted, parents, first);
+    let extent = hanging
+        .iter()
+        .map(|&bone| (fitted.positions[bone] - attach).dot(direction))
+        .fold(reach.length(), f32::max);
 
     // Keep a lateral limb on its own side of the body. A leg's cone points
     // nearly straight down, so `along` (distance along the axis) barely depends
@@ -965,15 +914,28 @@ pub fn fit_limb(
         return;
     }
     let rotation = glam::Quat::from_rotation_arc(direction, wanted.normalize());
-    let scale = wanted.length() / reach.length();
+    let scale = wanted.length() / extent;
 
-    for bone in &chain.bones {
-        let Some(index) = fitted.bones.iter().position(|b| b == bone) else {
-            continue;
-        };
-        let offset = fitted.positions[index] - attach;
-        fitted.positions[index] = attach + rotation * (offset * scale);
+    for bone in hanging {
+        let offset = fitted.positions[bone] - attach;
+        fitted.positions[bone] = attach + rotation * (offset * scale);
     }
+}
+
+/// A named bone and every bone below it.
+fn hanging_from(fitted: &Fitted, parents: &[Option<usize>], bone: &str) -> Vec<usize> {
+    let Some(top) = fitted.bones.iter().position(|b| b == bone) else {
+        return Vec::new();
+    };
+    let above = |b: usize| parents.get(b).copied().flatten();
+    // Bounded, so a parent cycle ends the walk rather than looping.
+    (0..fitted.bones.len())
+        .filter(|&b| {
+            std::iter::successors(Some(b), |&b| above(b))
+                .take(fitted.bones.len())
+                .any(|b| b == top)
+        })
+        .collect()
 }
 
 /// Swings every limb of a template onto the mesh.
@@ -985,13 +947,14 @@ pub fn fit_limb(
 /// after, because the body fit maps the rig's floor onto the mesh's ground.
 pub fn fit_limbs(
     fitted: &mut Fitted,
+    parents: &[Option<usize>],
     mesh: &Mesh,
     grid: &VoxelGrid,
     template: &crate::template::Template,
 ) {
     for chain in template.of_kind(crate::template::ChainKind::Limb) {
-        fit_limb(fitted, mesh, grid, chain);
-        refine_limb_joints(fitted, mesh, grid, chain);
+        fit_limb(fitted, parents, mesh, grid, chain);
+        refine_limb_joints(fitted, parents, mesh, grid, chain);
     }
 }
 
@@ -1025,6 +988,7 @@ pub fn fit_limbs(
 /// tip aimed at a surface vertex are both inside, so neither moves.
 pub fn refine_limb_joints(
     fitted: &mut Fitted,
+    parents: &[Option<usize>],
     mesh: &Mesh,
     grid: &VoxelGrid,
     chain: &crate::template::Chain,
@@ -1072,7 +1036,13 @@ pub fn refine_limb_joints(
             }
         }
         if count > 0 {
-            fitted.positions[index] = sum / count as f32;
+            let shift = sum / count as f32 - at;
+            // The rest of the chain is judged on its own; what hangs off it is not.
+            for moved in hanging_from(fitted, parents, bone) {
+                if moved == index || !chain.bones.contains(&fitted.bones[moved]) {
+                    fitted.positions[moved] += shift;
+                }
+            }
         }
     }
 }

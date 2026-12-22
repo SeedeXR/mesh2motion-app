@@ -192,6 +192,17 @@ impl GeodesicField {
     ///
     /// Returns `None` if the mesh has no vertices or the bone list is empty.
     pub fn compute(mesh: &Mesh, grid: &VoxelGrid, bones: &[BoneSegment]) -> Option<Self> {
+        Self::compute_for(mesh, grid, bones, &vec![true; bones.len()])
+    }
+
+    /// [`Self::compute`] for the bones that may hold weight. The rest are left
+    /// [`UNREACHABLE`] without searching: on the human that is a third of them.
+    pub fn compute_for(
+        mesh: &Mesh,
+        grid: &VoxelGrid,
+        bones: &[BoneSegment],
+        allowed: &[bool],
+    ) -> Option<Self> {
         if mesh.positions.is_empty() || bones.is_empty() {
             return None;
         }
@@ -211,7 +222,11 @@ impl GeodesicField {
         // One column per bone, computed independently — the parallel axis.
         let columns: Vec<Vec<f32>> = bones
             .par_iter()
-            .map(|bone| {
+            .enumerate()
+            .map(|(index, bone)| {
+                if !allowed.get(index).copied().unwrap_or(false) {
+                    return vec![UNREACHABLE; vertex_nodes.len()];
+                }
                 let field = dijkstra(grid, &graph, &steps, bone);
                 vertex_nodes
                     .iter()
@@ -340,13 +355,47 @@ fn dijkstra(
     dist
 }
 
+/// The part of a bone inside the grid, or `None` when none of it is.
+///
+/// Bone positions come from the user, and one dragged to 1e30 would otherwise be
+/// sampled voxel by voxel all the way there.
+fn clip_to_grid(grid: &VoxelGrid, bone: &BoneSegment) -> Option<(Vec3, Vec3)> {
+    let half = Vec3::splat(grid.voxel_size() * 0.5);
+    let [x, y, z] = grid.dims().map(|d| d as i32 - 1);
+    let (lo, hi) = (
+        grid.center(IVec3::ZERO) - half,
+        grid.center(IVec3::new(x, y, z)) + half,
+    );
+    let span = bone.tail - bone.head;
+    if !span.length().is_finite() {
+        return None;
+    }
+    let (mut enter, mut leave) = (0.0f32, 1.0f32);
+    for axis in 0..3 {
+        let (from, step) = (bone.head[axis], span[axis]);
+        if step == 0.0 {
+            if from < lo[axis] || from > hi[axis] {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = ((lo[axis] - from) / step, (hi[axis] - from) / step);
+        enter = enter.max(a.min(b));
+        leave = leave.min(a.max(b));
+    }
+    (enter <= leave).then(|| (bone.head + span * enter, bone.head + span * leave))
+}
+
 /// Voxels along the bone segment that lie inside the mesh.
 ///
 /// Sampled at half-voxel spacing, which cannot skip a voxel. A bone entirely
 /// outside the mesh yields no seeds, and every distance from it stays
 /// [`UNREACHABLE`] — see [`GeodesicField::unreachable_bones`].
 fn seed_nodes(grid: &VoxelGrid, graph: &SolidGraph, bone: &BoneSegment) -> Vec<u32> {
-    let span = bone.tail - bone.head;
+    let Some((head, tail)) = clip_to_grid(grid, bone) else {
+        return Vec::new();
+    };
+    let span = tail - head;
     let length = span.length();
     let samples = if length > 0.0 {
         ((length / (grid.voxel_size() * 0.5)).ceil() as usize).max(1)
@@ -358,7 +407,7 @@ fn seed_nodes(grid: &VoxelGrid, graph: &SolidGraph, bone: &BoneSegment) -> Vec<u
     let mut last = IVec3::splat(i32::MIN);
     for i in 0..=samples {
         let t = i as f32 / samples as f32;
-        let c = grid.coord_of(bone.head + span * t);
+        let c = grid.coord_of(head + span * t);
         if c == last {
             continue;
         }
@@ -621,5 +670,19 @@ mod tests {
         let a = GeodesicField::compute(&mesh, &grid, &bones).unwrap();
         let b = GeodesicField::compute(&mesh, &grid, &bones).unwrap();
         assert_eq!(a.distances, b.distances);
+    }
+
+    /// A bone dragged absurdly far away finishes, and still seeds what it crosses.
+    #[test]
+    fn a_bone_reaching_far_outside_the_grid_is_clipped() {
+        let mesh = single_box(Vec3::splat(-0.5), Vec3::splat(0.5));
+        let grid = VoxelGrid::build(&mesh, 16).expect("grid");
+        let bone = |tail: Vec3| BoneSegment {
+            head: Vec3::ZERO,
+            tail,
+        };
+        let bones = [Vec3::X * 1e9, Vec3::X * 1e30, Vec3::splat(f32::NAN)].map(bone);
+        let field = GeodesicField::compute(&mesh, &grid, &bones).expect("field");
+        assert_eq!(field.unreachable_bones(), [1, 2]);
     }
 }

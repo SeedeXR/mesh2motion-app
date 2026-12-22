@@ -185,10 +185,11 @@ pub fn fit(template_name: &str, model: &[u8]) -> Result<FittedSkeleton, RigError
     let mesh = mesh_of(&m2m_io::import::load(model)?);
 
     // 128 is the resolution the fitting tests use across all nine creatures.
-    let fitted: Fitted =
-        m2m_rig::fit::fit_template(&template, &rest, &mesh, 128).ok_or(RigError::CannotFit {
+    let fitted: Fitted = m2m_rig::fit::fit_template(&template, &rest, &parents, &mesh, 128).ok_or(
+        RigError::CannotFit {
             template: template.name.clone(),
-        })?;
+        },
+    )?;
 
     Ok(fitted_to_skeleton(
         &template,
@@ -647,11 +648,10 @@ fn solve(
     let grid = m2m_core::voxel::VoxelGrid::build(&mesh, 128).ok_or(RigError::NothingToBind {
         reason: "the mesh could not be voxelised",
     })?;
-    let field = m2m_core::geodesic::GeodesicField::compute(&mesh, &grid, &segments).ok_or(
-        RigError::NothingToBind {
-            reason: "no bone could reach the mesh",
-        },
-    )?;
+    let field = m2m_core::geodesic::GeodesicField::compute_for(&mesh, &grid, &segments, &allowed)
+        .ok_or(RigError::NothingToBind {
+        reason: "no bone could reach the mesh",
+    })?;
 
     let weights = m2m_core::skinning::assign_weights(
         &field,
@@ -1880,31 +1880,6 @@ fn bone_tracks(
     (rotations, translations)
 }
 
-/// Moves one clip from a library onto a fitted skeleton.
-///
-/// # Why retargeting rather than a copy
-///
-/// The library and the template look like the same rig and are not. Measured
-/// between `rig-human.glb` and `human-base-animations.glb`: **62 of 66 bones
-/// carry a different local rest rotation**, the worst by 179.9996 degrees, and
-/// the skeletons stand 1.638 m and 1.651 m tall. Copying tracks across would
-/// put limbs on backwards.
-///
-/// Bones are paired **by name**. For the human template that is exactly the
-/// identity — measured, the two joint lists match in name *and order* — which
-/// means **no fixture here can tell name-pairing from index-pairing**, and a
-/// mutation swapping one for the other survives. It stays by name because
-/// pairing by position is wrong the moment a library and a template order their
-/// joints differently, which nothing prevents; the survivor is a gap in the
-/// fixtures, not in the reasoning, and is recorded rather than papered over.
-///
-/// Whether a canonical bone name is a finger/digit bone — used to skip digit
-/// retargeting for a rig whose table opts out (see [`m2m_rig::automap::KnownRig`]).
-fn is_digit_bone(name: &str) -> bool {
-    const DIGITS: [&str; 5] = ["thumb", "index", "middle", "ring", "pinky"];
-    DIGITS.iter().any(|digit| name.starts_with(digit))
-}
-
 /// Drops the twist component of a rotation about `axis`, keeping the swing.
 ///
 /// Swing/twist decomposition: the part of `q` that spins about `axis` is the
@@ -1949,7 +1924,7 @@ fn clip_bone_mapping(
         let (mut auto, strategy) = m2m_rig::automap::map_bones_best(source, target, &rigs, 0.5);
         if let m2m_rig::automap::Strategy::Known(name) = &strategy {
             if rigs.iter().any(|r| &r.name == name && !r.retarget_digits) {
-                auto.retain(|&src, _| !is_digit_bone(&source.names[src]));
+                auto.retain(|&src, _| !m2m_rig::automap::is_digit_bone(&source.names[src]));
             }
         }
         if auto.len() > mapping.len() {
@@ -1959,6 +1934,24 @@ fn clip_bone_mapping(
     mapping
 }
 
+/// Moves one clip from a library onto a fitted skeleton.
+///
+/// # Why retargeting rather than a copy
+///
+/// The library and the template look like the same rig and are not. Measured
+/// between `rig-human.glb` and `human-base-animations.glb`: **62 of 66 bones
+/// carry a different local rest rotation**, the worst by 179.9996 degrees, and
+/// the skeletons stand 1.638 m and 1.651 m tall. Copying tracks across would
+/// put limbs on backwards.
+///
+/// Bones are paired **by name**. For the human template that is exactly the
+/// identity — measured, the two joint lists match in name *and order* — which
+/// means **no fixture here can tell name-pairing from index-pairing**, and a
+/// mutation swapping one for the other survives. It stays by name because
+/// pairing by position is wrong the moment a library and a template order their
+/// joints differently, which nothing prevents; the survivor is a gap in the
+/// fixtures, not in the reasoning, and is recorded rather than papered over.
+///
 /// # Errors
 ///
 /// [`RigError::UnknownClip`] when the library has no such clip.
@@ -3093,10 +3086,13 @@ mod tests {
             "ring_01_r",
             "pinky_02_l",
         ] {
-            assert!(super::is_digit_bone(name), "{name} is a digit");
+            assert!(m2m_rig::automap::is_digit_bone(name), "{name} is a digit");
         }
         for name in ["upperarm_l", "hand_r", "spine_01", "foot_l"] {
-            assert!(!super::is_digit_bone(name), "{name} is not a digit");
+            assert!(
+                !m2m_rig::automap::is_digit_bone(name),
+                "{name} is not a digit"
+            );
         }
     }
 
@@ -3469,8 +3465,9 @@ mod tests {
         // of its vertices exactly one. Whether that is too smooth is what the
         // legacy A/B in `memory/test.md` §9 is for. The distribution grew
         // smoother still (7104 -> 7129 four-influence) once `fit_limb` stopped
-        // aiming the right leg across the body at the left foot.
-        assert_eq!(report.influence_histogram, [250, 0, 20, 7129]);
+        // aiming the right leg across the body at the left foot, and again
+        // (-> 7262) once wrists stopped landing on the fingertips.
+        assert_eq!(report.influence_histogram, [104, 1, 32, 7262]);
     }
 
     /// diagnose grades a clean human fit as pass, with every joint inside the
