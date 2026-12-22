@@ -17,14 +17,13 @@ import {
   Color,
   DirectionalLight,
   type Material,
-  Mesh,
   type Object3D,
   PerspectiveCamera,
   Scene,
   SkeletonHelper,
   WebGLRenderer
 } from 'three'
-import { applyFraming, boundsOfBones, frameBounds, parseAnimated } from './model'
+import { applyFraming, boundsOfBones, frameBounds, parseAnimated, release } from './model'
 
 const FOV = 35
 
@@ -32,22 +31,12 @@ const FOV = 35
 export interface ClipPreview {
   /** The canvas to place in the DOM. */
   readonly canvas: HTMLCanvasElement
-  /** Loads the library character and its clips; call once. */
+  /** Loads a character and its clips, replacing the current one. */
   load(data: ArrayBuffer): Promise<void>
   /** Plays a clip by name, replacing whatever was playing. Unknown names are ignored. */
   play(clipName: string): void
   /** Releases the GPU resources. */
   dispose(): void
-}
-
-/** Frees the GPU buffers an object tree holds. */
-function release(root: Object3D): void {
-  root.traverse((object) => {
-    if (!(object instanceof Mesh)) return
-    object.geometry.dispose()
-    const material = object.material as Material | Material[]
-    for (const one of Array.isArray(material) ? material : [material]) one.dispose()
-  })
 }
 
 export function createClipPreview(): ClipPreview {
@@ -69,6 +58,8 @@ export function createClipPreview(): ClipPreview {
   let clips: readonly AnimationClip[] = []
   let bounds = new Box3()
   let last = 0
+  // The newest load wins, whichever order the parses finish in.
+  let request = 0
 
   function resize(): void {
     const { clientWidth: w, clientHeight: h } = renderer.domElement
@@ -89,6 +80,8 @@ export function createClipPreview(): ClipPreview {
   renderer.setAnimationLoop((now: number) => {
     if (mixer !== null) mixer.update((now - last) / 1000)
     last = now
+    // The canvas is unmounted outside the Animate step; don't draw it there.
+    if (!renderer.domElement.isConnected) return
     renderer.render(scene, camera)
   })
 
@@ -96,7 +89,12 @@ export function createClipPreview(): ClipPreview {
     canvas: renderer.domElement,
 
     async load(data): Promise<void> {
+      const mine = ++request
       const contents = await parseAnimated(data)
+      if (mine !== request) {
+        release(contents.root)
+        return
+      }
       if (root !== null) {
         scene.remove(root)
         release(root)

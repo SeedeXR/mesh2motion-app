@@ -32,7 +32,7 @@ export const STEPS: readonly StepDef[] = [
     id: StepId.LoadModel,
     label: 'Import model',
     icon: 'upload',
-    goal: 'Bring in a mesh as GLB, glTF or FBX.',
+    goal: 'Bring in a mesh as GLB or FBX.',
     success: 'The mesh appears in the viewport and the analysis reports no blocking problems.'
   },
   {

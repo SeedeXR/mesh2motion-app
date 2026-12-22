@@ -13,11 +13,13 @@ import {
   Box3,
   Mesh,
   type Camera,
+  type Material,
   Group,
   type Object3D,
   PerspectiveCamera,
   SkinnedMesh,
   Sphere,
+  Texture,
   Vector3
 } from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
@@ -331,6 +333,33 @@ export function withJointMoved(
   return positions.map((p, i): [number, number, number] =>
     i === index ? [to[0], to[1], to[2]] : [p[0], p[1], p[2]]
   )
+}
+
+/**
+ * Frees the GPU memory an object tree holds.
+ *
+ * Textures are freed explicitly: disposing a material does not touch them, and
+ * every clip preview parses its own copy, so a textured character would
+ * otherwise leak its whole texture set each time a clip was clicked.
+ */
+export function release(root: Object3D, geometry = true): void {
+  root.traverse((object) => {
+    if (!(object instanceof Mesh)) return
+    if (geometry) {
+      object.geometry.dispose()
+      if (object instanceof SkinnedMesh) object.skeleton.dispose()
+    }
+    const material = object.material as Material | Material[]
+    for (const one of Array.isArray(material) ? material : [material]) {
+      for (const value of Object.values(one)) {
+        if (!(value instanceof Texture)) continue
+        value.dispose()
+        // GLTFLoader decodes to ImageBitmaps, which hold memory until closed.
+        ;(value.image as { close?: () => void } | null)?.close?.()
+      }
+      one.dispose()
+    }
+  })
 }
 
 /** Whether any mesh under a parsed model carries per-vertex colours. */

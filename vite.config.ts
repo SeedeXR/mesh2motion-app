@@ -4,6 +4,9 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   root: '.',
   clearScreen: false,
+  // Only this app's pages: vite otherwise crawls legacy/, whose deps are not
+  // installed here, and gives up on pre-bundling altogether.
+  optimizeDeps: { entries: ['index.html', 'e2e/*.html'] },
   server: { port: 1420, strictPort: true },
   // TAURI_ENV_, never bare TAURI_: vite's loadEnv copies every matching
   // process.env key into the client bundle, and TAURI_SIGNING_PRIVATE_KEY /

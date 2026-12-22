@@ -2,6 +2,9 @@
 
 * { box-sizing: border-box; }
 
+/* An author `display` (the flex clip rows) otherwise beats the attribute. */
+[hidden] { display: none !important; }
+
 html, body, #app {
   height: 100%;
   margin: 0;

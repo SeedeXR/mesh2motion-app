@@ -89,31 +89,18 @@ void onRigProgress((p) => {
 })
 
 /** Index of the step the user is currently on. */
-// ponytail: nothing advances activeStep yet — each step gains its own completion
-// gate in P3-6. Backwards navigation works; forwards is deliberately absent
-// rather than fake.
 let activeStep = 0
 
 /** The model the user imported, or `null` before they have. */
 let loaded: ImportedFile | null = null
 
-/**
- * Size of the model's geometry payload, once it has crossed the bulk channel.
- *
- * Fetched but not yet drawn — the viewport arrives in P3-7. Reporting the size
- * is what proves the binary channel works end to end, and it is the number that
- * matters: FBX geometry is unshared per corner, so a 10.5k-vertex mesh crosses
- * as 62.5k vertices until welding lands.
- */
-let geometryBytes: number | null = null
+/** Why the last action failed, shown in the inspector until the next one. */
+let failure: string | null = null
 
-/**
- * The Three.js viewport, created on first use.
- *
- * Held across renders rather than rebuilt with the DOM: `render()` replaces the
- * shell's markup, and a new canvas each time would mean a new WebGL context
- * each time — browsers cap those and start dropping the oldest.
- */
+/** Bumped whenever the pipeline is reset. A solve that started before the reset
+ *  belongs to a discarded rig, so its result is dropped rather than applied. */
+let epoch = 0
+
 /** The furthest step unlocked so far. Steps are gated on real progress. */
 let furthestStep = 0
 
@@ -187,6 +174,9 @@ let trimEnd = 1
 let mirrored = false
 /** Character Arm-Space: 0–100, 50 neutral. Re-retargets the clip when changed. */
 let armSpace = 50
+/** Bumped by every play and stop, so a slow retarget cannot start a clip the
+ *  user has since stopped or replaced. */
+let previewRun = 0
 /** The rAF handle for the loop that walks the timeline slider during playback. */
 let playhead = 0
 /** The Animate step's 3-way view over the playing clip. Mesh by default, like
@@ -195,6 +185,13 @@ let animateView: 'mesh' | 'skeleton' | 'both' = 'mesh'
 /** Current animation-search query (filters the clip list by name/description/tags). */
 let clipQuery = ''
 
+/**
+ * The Three.js viewport, created on first use.
+ *
+ * Held across renders rather than rebuilt with the DOM: `render()` replaces the
+ * shell's markup, and a new canvas each time would mean a new WebGL context
+ * each time — browsers cap those and start dropping the oldest.
+ */
 let viewport: Viewport | null = null
 
 /** Which model-transform tool is active (rotate/move the model), or none. */
@@ -203,51 +200,39 @@ let transformMode: 'none' | 'rotate' | 'translate' = 'none'
 /** Whether the Pan view toggle is on (left-drag pans, to follow a travelling clip). */
 let panView = false
 
-/** The clip chooser's moving preview, created on first use, and which creature's
- *  library it has loaded. */
+/** The clip chooser's moving preview, created on first use, and what it has
+ *  loaded: a creature's library by name, or an imported model's own bytes. */
 let clipPreview: ClipPreview | null = null
-let libraryFor: string | null = null
+let previewSource: string | ArrayBuffer | null = null
 
 function ensureClipPreview(): ClipPreview {
   clipPreview ??= createClipPreview()
   return clipPreview
 }
 
-/** Loads a creature's animation library into the preview once, then shows the
- *  selected clip (or the first). */
-async function ensureLibrary(template: string): Promise<void> {
-  if (libraryFor === template || !isDesktop()) return
-  libraryFor = template
-  try {
-    await ensureClipPreview().load(await animationLibrary(template))
-    const first = clips?.[0]?.name
-    const show = clip ?? first
-    if (show !== undefined) ensureClipPreview().play(show)
-  } catch (err) {
-    libraryFor = null
-    console.error('clip preview library failed to load', err)
-  }
+/** The imported model's own clips, without the authoring leftovers. */
+function ownClipNames(): string[] {
+  return loaded?.import.clips.filter((n) => !n.includes('_source_')) ?? []
 }
 
-/** The model whose own bytes are loaded into the own-clips preview, so it loads once. */
-let ownPreviewFor: ArrayBuffer | null = null
-
-/** Own-clips mode: the preview plays the imported model's OWN bytes (mesh + clips),
- *  so the chooser shows the moving creature, the same as the human library does. */
-async function ensureOwnClipsPreview(): Promise<void> {
-  if (modelBytes === null || !isDesktop()) return
-  if (ownPreviewFor !== modelBytes) {
-    ownPreviewFor = modelBytes
-    try {
-      await ensureClipPreview().load(modelBytes)
-    } catch (err) {
-      ownPreviewFor = null
-      console.error('own-clips preview failed to load', err)
-      return
-    }
+/** Loads what the chooser previews — the creature's library, or the model's own
+ *  bytes in own-clips mode — once, then shows the selected clip (or the first). */
+async function ensurePreviewSource(): Promise<void> {
+  const source = ownClips ? modelBytes : chosen
+  if (source === null || previewSource === source || !isDesktop()) return
+  previewSource = source
+  try {
+    const bytes = typeof source === 'string' ? await animationLibrary(source) : source
+    if (previewSource !== source) return
+    await ensureClipPreview().load(bytes)
+    if (typeof source === 'string') await ensureClips()
+    if (previewSource !== source) return
+    const show = clip ?? (ownClips ? ownClipNames()[0] : clips?.[0]?.name)
+    if (show !== undefined) ensureClipPreview().play(show)
+  } catch (err) {
+    if (previewSource === source) previewSource = null
+    console.error('clip preview failed to load', err)
   }
-  const show = clip ?? loaded?.import.clips.find((n) => !n.includes('_source_'))
-  if (show !== undefined && show !== null) ensureClipPreview().play(show)
 }
 
 function ensureViewport(): Viewport {
@@ -268,6 +253,7 @@ interface Snapshot {
   fitted: FittedSkeleton | null
   bound: BindReport | null
   clip: string | null
+  ownClips: boolean
   activeStep: number
   furthestStep: number
 }
@@ -277,7 +263,7 @@ const history = new History<Snapshot>()
 /** Captures the current rig state. Values are reassigned immutably elsewhere, so
  * holding references is safe — a snapshot never sees a later mutation. */
 function snapshot(): Snapshot {
-  return { chosen, fitted, bound, clip, activeStep, furthestStep }
+  return { chosen, fitted, bound, clip, ownClips, activeStep, furthestStep }
 }
 
 /** Records the current state as an undo point. */
@@ -287,27 +273,72 @@ function record(): void {
 
 /** Applies a snapshot and redraws, including the viewport's fitted skeleton. */
 function restore(state: Snapshot): void {
+  haltPlayback()
+  if (markerMode) ensureViewport().endMarkerPlacement()
+  markerMode = false
+  exported = null
+  // The clip list belongs to the creature being left.
+  if (state.chosen !== chosen) clips = null
   chosen = state.chosen
   fitted = state.fitted
   bound = state.bound
   clip = state.clip
+  ownClips = state.ownClips
   activeStep = state.activeStep
   furthestStep = state.furthestStep
-  if (fitted !== null) {
-    ensureViewport().showFittedSkeleton(fitted.positions, fitted.parents, onJointEdited)
-  }
+  drawRig()
   render()
+}
+
+/** Draws the fitted skeleton, with its drag handles only on the step that edits
+ *  it. Playing a clip tears the handles down, so entering a step redraws them. */
+function drawRig(): void {
+  if (viewport === null) return
+  if (fitted === null) viewport.clearFittedSkeleton()
+  else {
+    const editing = STEPS[activeStep]?.id === StepId.EditSkeleton
+    viewport.showFittedSkeleton(fitted.positions, fitted.parents, editing ? onJointEdited : undefined)
+  }
+}
+
+/** Moves to a step, leaving nothing of the previous one running on screen: no
+ *  clip, no weight overlay, no armed marker clicks. */
+function goToStep(id: StepId): void {
+  haltPlayback()
+  if (markerMode) viewport?.endMarkerPlacement()
+  failure = null
+  activeStep = stepIndex(id)
+  drawRig()
+  render()
+}
+
+function stepIndex(id: StepId): number {
+  return STEPS.findIndex((s) => s.id === id)
+}
+
+/** Runs a user-triggered action and puts any failure where the user can see it. */
+async function act(work: () => Promise<void>): Promise<void> {
+  failure = null
+  try {
+    await work()
+  } catch (err) {
+    failure = err instanceof Error ? err.message : String(err)
+    console.error(failure)
+    render()
+  }
 }
 
 /**
  * Returns every piece of model-derived pipeline state to its initial value and
  * clears the viewport's rig, markers and running clip. The imported mesh itself
- * (`loaded`/`modelBytes`/`geometryBytes`) and global preferences (symmetry,
+ * (`loaded`/`modelBytes`) and global preferences (symmetry,
  * export settings) are left alone: this clears the *rigging*, so a new import or
  * an explicit "Start over" never inherits the previous model's skeleton,
  * weights, clip or unlocked steps.
  */
 function resetPipeline(): void {
+  epoch++
+  failure = null
   // Rig / skeleton
   chosen = null; fitted = null; fitting = false
   bound = null; binding = false
@@ -318,17 +349,14 @@ function resetPipeline(): void {
   markerPositions.clear()
   // Animate transport
   clips = null; clip = null; clipDuration = 0
-  playing = false; paused = false; direction = 1; fps = 30
+  haltPlayback(); fps = 30
   trimStart = 0; trimEnd = 1; mirrored = false; armSpace = 50; overdrive = 50
   animateView = 'mesh'; clipQuery = ''
-  cancelAnimationFrame(playhead); playhead = 0
   // Export result (the modal's format/skin/fps settings are a preference, kept)
   exported = null; exporting = false
-  // Preview caches — the next library / own-clips load rebuilds them
-  libraryFor = null; ownPreviewFor = null
-  // Viewport: drop the rig, markers and any running clip; the mesh stays.
+  previewSource = null
+  // Viewport: drop the rig and markers; the mesh stays.
   if (viewport !== null) {
-    viewport.stop()
     viewport.clearFittedSkeleton()
     viewport.endMarkerPlacement()
   }
@@ -365,11 +393,12 @@ function onJointEdited(positions: ReadonlyArray<readonly [number, number, number
   if (fitted === null) return
   fitted = { ...fitted, positions }
   bound = null
+  exported = null
   record()
 }
 
 /**
- * Escapes text bound for `innerHTML`.
+ * Escapes text bound for `innerHTML`, including quoted attribute values.
  *
  * A filename and an error message both carry text this app did not write — a
  * model saved as `<img onerror=...>.glb` would otherwise run as markup.
@@ -377,7 +406,8 @@ function onJointEdited(positions: ReadonlyArray<readonly [number, number, number
 function escape(text: string): string {
   const node = document.createElement('span')
   node.textContent = text
-  return node.innerHTML
+  // innerHTML leaves quotes alone, which would end an attribute early.
+  return node.innerHTML.replaceAll('"', '&quot;')
 }
 
 /**
@@ -405,6 +435,7 @@ function renderInspector(step: StepDef): string {
 
   const model = loaded.import
   const rigged = model.bones.length > 0
+  const ownCount = ownClipNames().length
   const truncated =
     model.over_influence_limit > 0
       ? `<p class="warn"><i data-lucide="alert-triangle" width="14" height="14" aria-hidden="true"></i>
@@ -418,23 +449,23 @@ function renderInspector(step: StepDef): string {
       <dt>Meshes</dt><dd>${model.meshes}${model.skinned_meshes > 0 ? ` (${model.skinned_meshes} skinned)` : ''}</dd>
       <dt>Bones</dt><dd>${rigged ? model.bones.length : 'none'}</dd>
       <dt>Clips</dt><dd>${model.clips.length}</dd>
-      <dt>Geometry</dt><dd>${geometryBytes === null ? '—' : `${(geometryBytes / 1_000_000).toFixed(1)} MB`}</dd>
+      <dt>Geometry</dt><dd>${modelBytes === null ? '—' : `${(modelBytes.byteLength / 1_000_000).toFixed(1)} MB`}</dd>
     </dl>
     ${
       rigged
         ? `<p style="color:var(--fg-1)">This model is already rigged${
-            model.clips.length > 0
-              ? ` and carries ${model.clips.length} ${
-                  model.clips.length === 1 ? 'clip' : 'clips'
+            ownCount > 0
+              ? ` and carries ${ownCount} ${
+                  ownCount === 1 ? 'clip' : 'clips'
                 } \u2014 play them directly, or`
               : ' \u2014'
           } re-rig from a template, or retarget our clips onto its own skeleton.</p>
            ${
-             model.clips.length > 0
+             ownCount > 0
                ? '<button id="play-own" class="action primary">Animate its own clips</button>'
                : ''
            }
-           <button id="proceed-rigged" class="action${model.clips.length > 0 ? '' : ' primary'}" ${
+           <button id="proceed-rigged" class="action${ownCount > 0 ? '' : ' primary'}" ${
              riggingImport ? 'disabled' : ''
            }>${riggingImport ? 'Reading rig\u2026' : 'Retarget our clips'}</button>
            <button id="rerig" class="action" ${riggingImport ? 'disabled' : ''}>Re-rig from template</button>`
@@ -643,17 +674,25 @@ function renderBindStep(): string {
 /** Bakes the weight-paint overlay and shows it in the viewport. */
 async function runPaint(): Promise<void> {
   if (loaded === null || fitted === null) return
+  const era = epoch
   const glb = await weightOverlay(loaded.path, fitted, 2.0)
+  // The user may have moved on while it baked.
+  if (era !== epoch || STEPS[activeStep]?.id !== StepId.BindWeights) return
   await ensureViewport().showOverlay(glb)
 }
 
 /** Solves the weights for the fitted skeleton. */
 async function runBind(): Promise<void> {
   if (loaded === null || fitted === null || binding) return
+  const era = epoch
+  const rig = fitted
   binding = true
   render()
   try {
-    bound = await bindWeights(loaded.path, fitted, 2.0)
+    const report = await bindWeights(loaded.path, rig, 2.0)
+    // A joint dragged or a rig replaced meanwhile makes these weights stale.
+    if (era !== epoch || rig !== fitted) return
+    bound = report
     exported = null
     // Bound weights are what an export carries, so this unlocks the last step.
     // Animate sits in between and has nothing to complete yet, so it does not
@@ -661,8 +700,10 @@ async function runBind(): Promise<void> {
     furthestStep = Math.max(furthestStep, 5)
     record()
   } finally {
-    binding = false
-    render()
+    if (era === epoch) {
+      binding = false
+      render()
+    }
   }
 }
 
@@ -671,10 +712,14 @@ async function runBind(): Promise<void> {
  *  skipping the template Choose/Fit steps entirely. */
 async function proceedRigged(): Promise<void> {
   if (loaded === null || riggingImport || binding) return
+  const era = epoch
   riggingImport = true
   render()
   try {
-    fitted = await skeletonFromImport(loaded.path)
+    const own = await skeletonFromImport(loaded.path)
+    if (era !== epoch) return
+    fitted = own
+    ownClips = false
     // No template; humanoid imports (the common already-rigged case) draw from
     // the human clip library, and the retarget auto-maps foreign bone names.
     chosen = 'human'
@@ -684,44 +729,41 @@ async function proceedRigged(): Promise<void> {
     // so this yields a complete rig with no marker/fit pass. It also unlocks
     // Animate + Export via furthestStep.
     await runBind()
-    activeStep = STEPS.findIndex((s) => s.id === StepId.Animate)
+    if (era !== epoch || bound === null) return
+    goToStep(StepId.Animate)
     record()
   } finally {
-    riggingImport = false
-    render()
+    if (era === epoch) {
+      riggingImport = false
+      render()
+    }
   }
 }
 
 /** Animate an already-rigged import with its OWN embedded clips — no fitting,
  *  no retarget. The mesh is already bound to its own skeleton, so its authored
  *  clips deform it directly (the correct path for a rigged, animated model). */
-function proceedOwnClips(): void {
-  if (loaded === null) return
+async function proceedOwnClips(name = ownClipNames()[0]): Promise<void> {
+  if (loaded === null || name === undefined) return
   ownClips = true
-  clip = loaded.import.clips[0] ?? null
-  furthestStep = Math.max(furthestStep, STEPS.findIndex((s) => s.id === StepId.Animate))
-  activeStep = STEPS.findIndex((s) => s.id === StepId.Animate)
-  render()
-  void playOwnClip()
-}
-
-/** Plays the selected own-clip on the imported model's own bytes. */
-async function playOwnClip(): Promise<void> {
-  if (modelBytes === null || clip === null) return
-  const duration = await ensureViewport().playAnimated(modelBytes, clip)
-  if (duration === null) return
-  playing = true
-  clipDuration = duration
-  render()
-  startPlayhead()
-  ensureViewport().setPlaybackRate(playbackRate())
+  clip = name
+  // This mode has no fitted rig; one left over would be offered for export with
+  // a clip its library does not have.
+  chosen = null
+  fitted = null
+  bound = null
+  clips = null
+  furthestStep = Math.max(furthestStep, stepIndex(StepId.Animate))
+  goToStep(StepId.Animate)
+  record()
+  await runPreview()
 }
 
 /** The Animate step: pick a clip to retarget onto the rig. */
 function renderAnimateStep(): string {
   // Own-clips mode: list the imported model's OWN clips (played directly).
   if (ownClips && loaded !== null) {
-    const names = loaded.import.clips.filter((n) => !n.includes('_source_'))
+    const names = ownClipNames()
     if (names.length === 0) return '<p style="color:var(--fg-2)">This model has no clips.</p>'
     const rows = names
       .map(
@@ -735,7 +777,11 @@ function renderAnimateStep(): string {
       .join('')
     const preview = '<div class="clip-preview" id="clip-preview" aria-label="Clip preview"></div>'
     return `${preview}<p style="color:var(--fg-2)">Playing this model's own clips.</p>${
-      clip === null ? '' : renderTransport()
+      playing
+        ? renderTransport()
+        : clip !== null
+          ? `<button id="preview" class="action">Play ${escape(humanizeClipName(clip))}</button>`
+          : ''
     }<div class="clip-list">${rows}</div>`
   }
   if (fitted === null || chosen === null) {
@@ -752,24 +798,26 @@ function renderAnimateStep(): string {
   // on the library character — see what a motion looks like before committing.
   const preview = '<div class="clip-preview" id="clip-preview" aria-label="Clip preview"></div>'
   // Search across the name, its humanised form, and category tags.
-  const matches = clips.filter((c) => clipMatches(c.name, clipQuery))
+  const query = clipQuery
   const search = `<input id="clip-search" class="clip-search" type="search" placeholder="Search animations…" value="${escape(
-    clipQuery
+    query
   )}" aria-label="Search animations"/>`
-  const list =
-    matches.length === 0
-      ? `<p style="color:var(--fg-2)">No animation matches “${escape(clipQuery)}”.</p>`
-      : matches
-          .map(
-            (c) => `
+  // Every clip is in the DOM and the query only hides, so live filtering can
+  // bring one back without a render.
+  const list = `<p id="clip-none" style="color:var(--fg-2)" ${
+    clips.some((c) => clipMatches(c.name, query)) ? 'hidden' : ''
+  }>No animation matches.</p>${clips
+    .map(
+      (c) => `
         <button class="action template clip-item" data-clip="${escape(c.name)}"
+                ${clipMatches(c.name, query) ? '' : 'hidden'}
                 ${c.name === clip ? 'aria-current="true"' : ''}>
           <span class="clip-text"><span class="clip-name">${escape(c.name)}</span>
             <span class="clip-desc">${escape(clipDescription(c.name))}</span></span>
           <span class="clip-dur">${c.duration.toFixed(2)}s</span>
         </button>`
-          )
-          .join('')
+    )
+    .join('')}`
 
   // 3-way view over the playing clip: mesh, skeleton, or both.
   const seg = (v: 'mesh' | 'skeleton' | 'both', label: string): string =>
@@ -819,10 +867,10 @@ function renderTransport(): string {
       <div class="anim-head"><span>Overdrive</span><span id="overdrive-val" class="anim-val">${overdrive}</span></div>
       <input id="overdrive" class="anim-slider" type="range" min="0" max="100" step="1" value="${overdrive}" aria-label="Overdrive (playback speed)"/>
     </div>
-    <div class="anim-ctl">
+    ${ownClips ? '' : `<div class="anim-ctl">
       <div class="anim-head"><span>Character Arm-Space</span><span id="arm-space-val" class="anim-val">${armSpace}</span></div>
       <input id="arm-space" class="anim-slider" type="range" min="0" max="100" step="1" value="${armSpace}" aria-label="Character Arm-Space"/>
-    </div>
+    </div>`}
     <div class="anim-ctl">
       <div class="anim-head"><span>Trim</span><span class="anim-sub">${frames} total frames</span></div>
       <div class="trim-range">
@@ -831,44 +879,63 @@ function renderTransport(): string {
       </div>
       <div class="anim-ends"><span id="trim-start-val">${startF}</span><span id="trim-end-val">${endF}</span></div>
     </div>
-    <label class="toggle"><input type="checkbox" id="mirror" ${
+    ${ownClips ? '' : `<label class="toggle"><input type="checkbox" id="mirror" ${
       mirrored ? 'checked' : ''
-    }/> Mirror</label>`
+    }/> Mirror</label>`}`
 }
 
-/** Plays the chosen clip in the viewport, or stops it. */
+/** Plays the chosen clip: the imported model's own bytes in own-clips mode,
+ *  otherwise the library clip retargeted onto the fitted rig. */
 async function runPreview(): Promise<void> {
-  if (loaded === null || fitted === null || chosen === null || clip === null || playing) return
+  const name = clip
+  if (loaded === null || name === null || playing) return
+  const run = ++previewRun
   playing = true
   paused = false
   direction = 1
   render()
   try {
-    const glb = await previewAnimation(loaded.path, fitted, 2.0, chosen, clip, mirrored, armSpace)
-    const duration = await ensureViewport().playAnimated(glb, clip)
-    if (duration === null) {
-      playing = false
-      render()
-      return
+    let glb = modelBytes
+    if (!ownClips) {
+      if (fitted === null || chosen === null) throw new Error('Fit a skeleton before playing a clip.')
+      glb = await previewAnimation(loaded.path, fitted, 2.0, chosen, name, mirrored, armSpace)
     }
+    if (run !== previewRun || glb === null) return
+    const duration = await ensureViewport().playAnimated(glb, name)
+    if (run !== previewRun) return
+    if (duration === null) throw new Error(`${name} is not in the animated model.`)
     clipDuration = duration
     render() // the timeline max needs the real duration
     startPlayhead()
     ensureViewport().setPlaybackRate(playbackRate()) // carry Overdrive across clips
   } catch (err) {
+    // A clip the user already stopped or replaced has nothing left to report.
+    if (run !== previewRun) return
     playing = false
-    render()
-    const message = err instanceof Error ? err.message : String(err)
-    console.error('preview failed', message)
+    throw err
   }
 }
 
-function stopPreview(): void {
-  if (!playing) return
+/** Stops the clip or overlay on screen, and any preview still being built. */
+function haltPlayback(): void {
+  previewRun++
   stopPlayhead()
-  ensureViewport().stop()
+  viewport?.stop()
   playing = false
+  paused = false
+  direction = 1
+}
+
+function stopPreview(): void {
+  haltPlayback()
   render()
+}
+
+/** Rebuilds the playing clip, for the options that are baked in Rust. */
+function replay(): void {
+  if (!playing) return
+  stopPreview()
+  void act(runPreview)
 }
 
 /** The signed playback rate: direction × the Overdrive speed (50 → 1×). */
@@ -926,13 +993,12 @@ function stopPlayhead(): void {
 
 /** Fetches the chosen creature's clips once, then re-renders with them. */
 async function ensureClips(): Promise<void> {
-  if (clips !== null || chosen === null || !isDesktop()) return
-  try {
-    clips = await animationClips(chosen)
-  } catch {
-    // A creature with no library is a fact to show, not an error to throw.
-    clips = []
-  }
+  const template = chosen
+  if (clips !== null || template === null || !isDesktop()) return
+  // A creature with no library is a fact to show, not an error to throw.
+  const found = await animationClips(template).catch(() => [])
+  if (template !== chosen || clips !== null) return
+  clips = found
   render()
 }
 
@@ -1013,6 +1079,7 @@ function renderExportModal(): string {
 /** Writes the rigged model to a file the user picks, with the modal's options. */
 async function runExport(): Promise<void> {
   if (loaded === null || fitted === null || exporting) return
+  const era = epoch
   exporting = true
   render()
   try {
@@ -1026,10 +1093,12 @@ async function runExport(): Promise<void> {
       trimEnd
     })
     // A cancelled dialog leaves the previous result alone rather than clearing it.
-    if (saved !== null) exported = saved
+    if (saved !== null && era === epoch) exported = saved
   } finally {
-    exporting = false
-    render()
+    if (era === epoch) {
+      exporting = false
+      render()
+    }
   }
 }
 
@@ -1043,28 +1112,26 @@ async function ensureTemplates(): Promise<void> {
 /** A template was chosen: place markers (its default flow) or, for a template
  *  with no marker set, fall straight through to automatic fitting. */
 function chooseTemplate(name: string): void {
-  if (markerSetFor(name) !== null) void enterMarkerMode(name)
-  // Animals autofit with no markers; jump to the Fit step so the joint handles
-  // (adjust for precision) and Bind (resolve) are surfaced, not hidden.
-  else void runFit(name, true)
+  if (markerSetFor(name) !== null) enterMarkerMode(name)
+  else void act(() => runFit(name))
 }
 
 /** Enters the marker-placement flow for a template: clears any prior rig, shows
  *  the bare model, and arms the viewport to place markers on it. */
-async function enterMarkerMode(name: string): Promise<void> {
+function enterMarkerMode(name: string): void {
+  if (name !== chosen) clips = null
   chosen = name
+  clip = null
+  ownClips = false
   markerMode = true
   markerPositions.clear()
   activeSlot = markerSetFor(name)?.[0]?.id ?? null
   // Drop any skeleton from a previous solve so only the bare mesh and the
-  // markers show while placing (the "Re-place markers" case; a no-op on first
-  // entry, when nothing is drawn yet).
-  ensureViewport().clearFittedSkeleton()
+  // markers show while placing (the "Re-place markers" case).
   fitted = null
   bound = null
-  activeStep = STEPS.findIndex((s) => s.id === StepId.EditSkeleton)
-  furthestStep = Math.max(furthestStep, activeStep)
-  render()
+  furthestStep = Math.max(furthestStep, stepIndex(StepId.EditSkeleton))
+  goToStep(StepId.EditSkeleton)
 }
 
 /** Sets a slot's marker to a point, mirroring to its pair when symmetry is on. */
@@ -1157,51 +1224,64 @@ async function runMarkerFit(): Promise<void> {
     .filter((s) => markerPositions.has(s.id))
     .map((s) => ({ bone: s.bone, position: markerPositions.get(s.id) as [number, number, number] }))
   if (markers.length < 2) return
+  const era = epoch
   fitting = true
   render()
   try {
-    const viewport = ensureViewport()
-    viewport.endMarkerPlacement()
+    const solved = await fitFromMarkers(chosen, markers, path)
+    if (era !== epoch) return
+    // Left only once solved: a failed solve keeps the markers to correct.
+    ensureViewport().endMarkerPlacement()
     markerMode = false
-    fitted = await fitFromMarkers(chosen, markers, path)
-    bound = null
-    clips = null
-    clip = null
-    viewport.showFittedSkeleton(fitted.positions, fitted.parents, onJointEdited)
-    furthestStep = Math.max(furthestStep, 3)
-    record()
+    placeRig(solved)
   } finally {
-    fitting = false
-    render()
+    if (era === epoch) {
+      fitting = false
+      render()
+    }
   }
 }
 
-/** Places the chosen template's skeleton and draws it. */
-async function runFit(name: string, advance = false): Promise<void> {
+/** Adopts a newly solved skeleton and shows it on the Fit step, where its joint
+ *  handles are; whatever hung off the previous one is stale. */
+function placeRig(solved: FittedSkeleton): void {
+  fitted = solved
+  bound = null
+  exported = null
+  ownClips = false
+  // A different creature has a different library.
+  clips = null
+  clip = null
+  // A placed skeleton is what binding needs.
+  furthestStep = Math.max(furthestStep, stepIndex(StepId.BindWeights))
+  goToStep(StepId.EditSkeleton)
+  record()
+}
+
+/** Places the chosen template's skeleton automatically. */
+async function runFit(name: string): Promise<void> {
   if (loaded === null || fitting) return
   if (markerMode) {
     ensureViewport().endMarkerPlacement()
     markerMode = false
   }
+  const era = epoch
+  const previous = chosen
   chosen = name
   fitting = true
   render()
   try {
-    fitted = await fitSkeleton(name, loaded.path)
-    bound = null
-    // A different creature has a different library.
-    clips = null
-    clip = null
-    ensureViewport().showFittedSkeleton(fitted.positions, fitted.parents, onJointEdited)
-    // A placed skeleton is what binding needs. The Fit step in between has
-    // nothing to complete yet, so it does not gate the one after it.
-    furthestStep = Math.max(furthestStep, 3)
-    // Autofit from Choose-skeleton lands on the Fit step so its bone handles show.
-    if (advance) activeStep = STEPS.findIndex((s) => s.id === StepId.EditSkeleton)
-    record()
+    const solved = await fitSkeleton(name, loaded.path)
+    if (era === epoch) placeRig(solved)
+  } catch (err) {
+    // The rig on screen, if any, still belongs to the previous choice.
+    if (era === epoch) chosen = previous
+    throw err
   } finally {
-    fitting = false
-    render()
+    if (era === epoch) {
+      fitting = false
+      render()
+    }
   }
 }
 
@@ -1213,48 +1293,41 @@ async function runImport(button: HTMLButtonElement): Promise<void> {
   }
   button.disabled = true
   button.textContent = 'Reading\u2026'
-  try {
-    const picked = await importModel()
-    // A cancelled picker leaves the previous import alone rather than clearing it.
-    if (picked !== null) {
-      // A new model starts a clean pipeline — no prior rig, markers, clip or
-      // unlocked step may bleed into it (resetPipeline clears the viewport rig,
-      // the preview caches and the animate transport).
-      resetPipeline()
-      loaded = picked
-      const geometry = await loadModel(picked.path)
-      geometryBytes = geometry.byteLength
-      // Kept so an already-rigged import can play its OWN clips without a retarget.
-      modelBytes = geometry
-      // A model is what the skeleton step needs, so earning it unlocks that step;
-      // the downstream steps re-lock because nothing is rigged yet.
-      furthestStep = 1
-      // A new import is its own baseline — the previous model's undo history,
-      // which rewinds into a mesh that is no longer loaded, is discarded.
-      history.clear()
-      record()
-      // Rendered before drawing, so the canvas is in the DOM and has a size to
-      // frame the model against.
-      render()
-      const viewport = ensureViewport()
-      // A new model arrives untransformed; the gizmo is cleared inside show().
-      transformMode = 'none'
-      await viewport.show(geometry)
-      // Surface the render diagnostics for "the viewport is blank" reports.
-      const diag = viewport.info()
-      console.log('viewport:', diag)
-      void reportStartup(`viewport ${diag}`)
-      const el = document.querySelector<HTMLSpanElement>('#diag')
-      if (el !== null) el.textContent = diag
-      return
-    }
+  const picked = await importModel()
+  // A cancelled picker leaves the previous import alone rather than clearing it.
+  if (picked === null) {
     render()
-  } catch (err) {
-    button.disabled = false
-    button.textContent = 'Import model\u2026'
-    const message = err instanceof Error ? err.message : String(err)
-    button.insertAdjacentHTML('afterend', `<p style="color:var(--err)">${escape(message)}</p>`)
+    return
   }
+  // Read before anything is discarded: a file that will not load must not cost
+  // the user the model and rig they already have.
+  const geometry = await loadModel(picked.path)
+  // A new model starts a clean pipeline — no prior rig, markers, clip or
+  // unlocked step may bleed into it (resetPipeline clears the viewport rig,
+  // the preview caches and the animate transport).
+  resetPipeline()
+  loaded = picked
+  // Kept so an already-rigged import can play its OWN clips without a retarget.
+  modelBytes = geometry
+  // A model is what the skeleton step needs, so earning it unlocks that step;
+  // the downstream steps re-lock because nothing is rigged yet.
+  activeStep = 0
+  furthestStep = 1
+  // A new import is its own baseline — the previous model's undo history,
+  // which rewinds into a mesh that is no longer loaded, is discarded.
+  history.clear()
+  record()
+  // Rendered before drawing, so the canvas is in the DOM and has a size to
+  // frame the model against.
+  render()
+  const viewport = ensureViewport()
+  await viewport.show(geometry)
+  // Surface the render diagnostics for "the viewport is blank" reports.
+  const diag = viewport.info()
+  console.log('viewport:', diag)
+  void reportStartup(`viewport ${diag}`)
+  const el = document.querySelector<HTMLSpanElement>('#diag')
+  if (el !== null) el.textContent = diag
 }
 
 function renderRail(): string {
@@ -1322,12 +1395,29 @@ function renderViewportNav(canPan: boolean): string {
     </div>`
 }
 
+/** The step the markup on screen was built for. */
+let renderedStep = -1
+
+/** A selector that finds the same control in freshly built markup, or null. */
+function selectorFor(element: Element | null): string | null {
+  if (element === null) return null
+  if (element.id !== '') return `#${CSS.escape(element.id)}`
+  const data = [...element.attributes].find((a) => a.name.startsWith('data-'))
+  return data === undefined ? null : `[${data.name}="${CSS.escape(data.value)}"]`
+}
+
 function render(): void {
   const step = STEPS[activeStep]
   if (step === undefined) throw new Error(`no step at index ${activeStep}`)
 
   const app = document.querySelector<HTMLDivElement>('#app')
   if (app === null) throw new Error('#app mount point missing from index.html')
+
+  // Replacing the markup drops focus and scroll; carry both across, or a
+  // keyboard user is sent back to the top of the page by every button press.
+  const focused = selectorFor(document.activeElement)
+  const scroll = renderedStep === activeStep ? (app.querySelector('.inspector')?.scrollTop ?? 0) : 0
+  renderedStep = activeStep
 
   app.innerHTML = `
     <div class="shell">
@@ -1344,8 +1434,8 @@ function render(): void {
         <div class="viewport-empty">
           <i data-lucide="bone" width="40" height="40" stroke-width="1" aria-hidden="true"></i>
           <div>
-            <div style="color:var(--fg-1);font-size:var(--fs-lg)">${loaded === null ? 'No model loaded' : escape(loaded.name)}</div>
-            <div>${loaded === null ? 'Import a mesh to begin' : 'Viewport rendering arrives with the model preview step'}</div>
+            <div style="color:var(--fg-1);font-size:var(--fs-lg)">No model loaded</div>
+            <div>Import a mesh to begin</div>
           </div>
         </div>
         ${loaded === null ? '' : renderViewportNav(step.id === StepId.Animate)}
@@ -1354,6 +1444,7 @@ function render(): void {
 
       <aside class="inspector" aria-label="Properties">
         <h2>${step.label}</h2>
+        ${failure === null ? '' : `<p role="alert" style="color:var(--err);overflow-wrap:anywhere">${escape(failure)}</p>`}
         ${renderInspector(step)}
       </aside>
 
@@ -1363,6 +1454,11 @@ function render(): void {
         <span id="diag">—</span>
       </div>
     </div>`
+
+  // Before any listener is bound: refocusing a clip must not restart its preview.
+  if (focused !== null) app.querySelector<HTMLElement>(focused)?.focus({ preventScroll: true })
+  const inspector = app.querySelector('.inspector')
+  if (inspector !== null) inspector.scrollTop = scroll
 
   // The canvas is moved into the freshly built shell rather than recreated.
   if (loaded !== null) {
@@ -1424,28 +1520,26 @@ function render(): void {
 
   const importButton = app.querySelector<HTMLButtonElement>('#import')
   if (importButton !== null) {
-    importButton.addEventListener('click', () => void runImport(importButton))
+    importButton.addEventListener('click', () => void act(() => runImport(importButton)))
   }
 
   // Already-rigged import: skip fitting and animate its own rig, or re-rig.
-  app.querySelector<HTMLButtonElement>('#play-own')?.addEventListener('click', () => proceedOwnClips())
-  app.querySelector<HTMLButtonElement>('#proceed-rigged')?.addEventListener('click', () => void proceedRigged())
-  app.querySelector<HTMLButtonElement>('#rerig')?.addEventListener('click', () => {
-    activeStep = STEPS.findIndex((s) => s.id === StepId.LoadSkeleton)
-    render()
-  })
+  app.querySelector<HTMLButtonElement>('#play-own')?.addEventListener('click', () => void act(() => proceedOwnClips()))
+  app.querySelector<HTMLButtonElement>('#proceed-rigged')?.addEventListener('click', () => void act(proceedRigged))
+  app.querySelector<HTMLButtonElement>('#rerig')?.addEventListener('click', () => goToStep(StepId.LoadSkeleton))
 
   const bindButton = app.querySelector<HTMLButtonElement>('#bind')
-  bindButton?.addEventListener('click', () => void runBind())
+  bindButton?.addEventListener('click', () => void act(runBind))
 
-  app.querySelector<HTMLButtonElement>('#paint')?.addEventListener('click', () => void runPaint())
+  app.querySelector<HTMLButtonElement>('#paint')?.addEventListener('click', () => void act(runPaint))
 
   // Auto-fit again re-runs the automatic placement — handy after orienting or
   // moving the model on the grid.
   app
     .querySelector<HTMLButtonElement>('#refit')
     ?.addEventListener('click', () => {
-      if (chosen !== null) void runFit(chosen)
+      const name = chosen
+      if (name !== null) void act(() => runFit(name))
     })
 
   // Marker-placement flow: ring selection, symmetry, solve / auto-fit.
@@ -1458,15 +1552,16 @@ function render(): void {
   app.querySelector<HTMLInputElement>('#symmetry')?.addEventListener('change', (event) => {
     useSymmetry = (event.target as HTMLInputElement).checked
   })
-  app.querySelector<HTMLButtonElement>('#solve')?.addEventListener('click', () => void runMarkerFit())
+  app.querySelector<HTMLButtonElement>('#solve')?.addEventListener('click', () => void act(runMarkerFit))
   app.querySelector<HTMLButtonElement>('#save-markers')?.addEventListener('click', () => void saveMarkers())
   app.querySelector<HTMLButtonElement>('#autofit')?.addEventListener('click', () => {
-    if (chosen !== null) void runFit(chosen)
+    const name = chosen
+    if (name !== null) void act(() => runFit(name))
   })
   app
     .querySelector<HTMLButtonElement>('#replace-markers')
     ?.addEventListener('click', () => {
-      if (chosen !== null) void enterMarkerMode(chosen)
+      if (chosen !== null) enterMarkerMode(chosen)
     })
 
   // While placing markers, keep the viewport armed to pick and the placed
@@ -1496,10 +1591,10 @@ function render(): void {
   })
   app.querySelector<HTMLButtonElement>('#ex-download')?.addEventListener('click', () => {
     exportModal?.close()
-    void runExport()
+    void act(runExport)
   })
 
-  app.querySelector<HTMLButtonElement>('#preview')?.addEventListener('click', () => void runPreview())
+  app.querySelector<HTMLButtonElement>('#preview')?.addEventListener('click', () => void act(runPreview))
   app.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((button) => {
     const v = button.dataset['view']
     if (v !== 'mesh' && v !== 'skeleton' && v !== 'both') return
@@ -1523,12 +1618,7 @@ function render(): void {
     if (val !== null) val.textContent = String(armSpace)
   })
   // Baked on the Rust side, so re-retarget only when the drag settles.
-  armInput?.addEventListener('change', () => {
-    if (playing) {
-      stopPreview()
-      void runPreview()
-    }
-  })
+  armInput?.addEventListener('change', replay)
   // Trim works in frames (like Mixamo's "N total frames"), stored as fractions.
   const trimFrames = (): number => Math.max(1, totalFrames(clipDuration, fps))
   const showTrim = (): void => {
@@ -1565,14 +1655,13 @@ function render(): void {
     app.querySelectorAll<HTMLButtonElement>('.clip-item').forEach((btn) => {
       btn.hidden = !clipMatches(btn.dataset['clip'] ?? '', clipQuery)
     })
+    const none = app.querySelector<HTMLElement>('#clip-none')
+    if (none !== null) none.hidden = app.querySelector('.clip-item:not([hidden])') !== null
   })
   app.querySelector<HTMLInputElement>('#mirror')?.addEventListener('change', (event) => {
     mirrored = (event.target as HTMLInputElement).checked
     // Mirroring is baked on the Rust side, so re-retarget the clip to apply it.
-    if (playing) {
-      stopPreview()
-      void runPreview()
-    }
+    replay()
   })
   app.querySelector<HTMLButtonElement>('#play-back')?.addEventListener('click', () => setDirection(-1))
   app.querySelector<HTMLButtonElement>('#play-fwd')?.addEventListener('click', () => setDirection(1))
@@ -1602,8 +1691,8 @@ function render(): void {
       button.addEventListener('click', () => {
         stopPreview()
         clip = ownClipName
-        render()
-        void playOwnClip()
+        record()
+        void act(runPreview)
       })
       return
     }
@@ -1619,7 +1708,7 @@ function render(): void {
         exported = null
         clipPreview?.play(clipName)
         record()
-        void runPreview()
+        void act(runPreview)
       })
       return
     }
@@ -1631,63 +1720,57 @@ function render(): void {
     ensureViewport().setSkeletonVisible(false)
     ensureViewport().setAnimateView(animateView)
     // Own-clips mode plays the model's own bytes; there is no template library.
-    if (!ownClips) {
-      void ensureClips()
-      // Mount the persistent preview canvas and load the creature's library once.
-      const slot = app.querySelector<HTMLElement>('#clip-preview')
-      if (slot !== null && chosen !== null) {
-        slot.appendChild(ensureClipPreview().canvas)
-        void ensureLibrary(chosen)
-      }
-    } else {
-      // Own-clips: preview the model's own bytes (mesh + clips) in the chooser.
-      const slot = app.querySelector<HTMLElement>('#clip-preview')
-      if (slot !== null) {
-        slot.appendChild(ensureClipPreview().canvas)
-        void ensureOwnClipsPreview()
-      }
+    if (!ownClips) void ensureClips()
+    // Mount the persistent preview canvas and load what it previews once.
+    const slot = app.querySelector<HTMLElement>('#clip-preview')
+    if (slot !== null) {
+      slot.appendChild(ensureClipPreview().canvas)
+      void ensurePreviewSource()
     }
   }
 
-  if (step.id === StepId.LoadSkeleton && loaded !== null) void ensureTemplates()
+  if (step.id === StepId.LoadSkeleton && loaded !== null && templates === null && failure === null) {
+    void act(ensureTemplates)
+  }
 
   app.querySelectorAll<HTMLButtonElement>('.step[data-step]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const next = Number(btn.dataset['step'])
-      if (Number.isInteger(next)) {
-        activeStep = next
-        render()
-      }
+      const next = STEPS[Number(btn.dataset['step'])]
+      if (next !== undefined && next !== step) goToStep(next.id)
     })
   })
 
-  document.querySelector<HTMLButtonElement>('#start-over')?.addEventListener('click', () => void resetToImport())
+  document.querySelector<HTMLButtonElement>('#start-over')?.addEventListener('click', () => void act(resetToImport))
 
   void showEnvironment()
 }
 
-/** Reports what we are running inside, proving the IPC round-trip works. */
-async function showEnvironment(): Promise<void> {
-  const el = document.querySelector<HTMLSpanElement>('#env')
-  if (el === null) return
+/** What we are running inside. Probed once: `render` runs constantly, and each
+ *  probe can open a WebGL context, of which browsers allow only a few before
+ *  dropping the oldest — the viewport's. */
+let environment: Promise<string> | null = null
 
+async function showEnvironment(): Promise<void> {
+  const text = await (environment ??= describeEnvironment())
+  const el = document.querySelector<HTMLSpanElement>('#env')
+  if (el !== null) el.textContent = text
+}
+
+async function describeEnvironment(): Promise<string> {
   const backend = await detectBackend()
 
   // document.fonts.check() is only meaningful once loading has settled.
   await document.fonts.ready
   const fontLoaded = document.fonts.check('400 13px "Asta Sans"')
 
-  if (!isDesktop()) {
-    el.textContent = `browser · ${backend} · no native core`
-    return
-  }
+  if (!isDesktop()) return `browser · ${backend} · no native core`
   try {
     const info = await buildInfo()
     await reportStartup(`render ${backend}, font ${fontLoaded ? 'ok' : 'MISSING'}`)
-    el.textContent = `v${info.version} · ${info.target} · ${backend} · native core ready`
+    return `v${info.version} · ${info.target} · ${backend} · native core ready`
   } catch (err) {
-    el.textContent = 'native core unavailable'
     console.error('ipc failed', err)
+    return 'native core unavailable'
   }
 }
 
@@ -1697,6 +1780,8 @@ async function showEnvironment(): Promise<void> {
 window.addEventListener('keydown', (event) => {
   const meta = event.metaKey || event.ctrlKey
   if (!meta || event.key.toLowerCase() !== 'z') return
+  // A text field has its own undo.
+  if (event.target instanceof HTMLInputElement && event.target.type === 'search') return
   event.preventDefault()
   if (event.shiftKey) redo()
   else undo()
@@ -1723,20 +1808,14 @@ async function maybeAutoload(): Promise<void> {
   if (await devAutoproceed().catch(() => false)) {
     const clipName = await devAutoclip().catch(() => null)
     // A rigged, animated import plays its OWN clips; otherwise retarget our lib.
-    if (loaded !== null && loaded.import.clips.length > 0) {
-      ownClips = true
-      clip = loaded.import.clips.find((n) => n === clipName) ?? loaded.import.clips[0] ?? null
-      furthestStep = Math.max(furthestStep, STEPS.findIndex((s) => s.id === StepId.Animate))
-      activeStep = STEPS.findIndex((s) => s.id === StepId.Animate)
-      render()
-      await playOwnClip()
-      render()
+    if (ownClipNames().length > 0) {
+      await proceedOwnClips(ownClipNames().find((n) => n === clipName))
     } else {
       await proceedRigged()
       if (clipName !== null && chosen !== null) {
         await ensureClips()
         clip = clips?.find((c) => c.name === clipName)?.name ?? clips?.[0]?.name ?? null
-        await ensureLibrary(chosen)
+        await ensurePreviewSource()
         render()
         await runPreview()
         render()
@@ -1792,8 +1871,6 @@ async function maybeAutoload(): Promise<void> {
   }
   if (template === null) return
   await runFit(template)
-  activeStep = STEPS.findIndex((s) => s.id === StepId.EditSkeleton)
-  render()
 
   // Optionally drive the marker-placement flow: seed the markers from the
   // auto-fit joints (a stand-in for clicking each one) and rest in placement
@@ -1807,7 +1884,7 @@ async function maybeAutoload(): Promise<void> {
         if (p !== undefined) truth.set(bone, [p[0], p[1], p[2]])
       })
     }
-    await enterMarkerMode(template)
+    enterMarkerMode(template)
     for (const slot of markerSetFor(template) ?? []) {
       let at = truth.get(slot.bone)
       // The chin slot maps to the `head` bone, which sits at the forehead; the
@@ -1849,8 +1926,7 @@ async function maybeAutoload(): Promise<void> {
   // Optionally bind and show the weight-paint overlay, for the Bind step.
   if (await devAutopaint().catch(() => false)) {
     await runBind()
-    activeStep = STEPS.findIndex((s) => s.id === StepId.BindWeights)
-    render()
+    goToStep(StepId.BindWeights)
     await runPaint()
     render()
     return
@@ -1868,7 +1944,7 @@ async function maybeAutoload(): Promise<void> {
   await runBind()
   await ensureClips()
   clip = clips?.find((c) => c.name === autoclip)?.name ?? clips?.[0]?.name ?? null
-  activeStep = STEPS.findIndex((s) => s.id === StepId.Animate)
+  goToStep(StepId.Animate)
   // Dev/screenshot: preselect the 3-way view so the animated skeleton can be shot.
   const view = await devAnimateView().catch(() => null)
   if (view === 'mesh' || view === 'skeleton' || view === 'both') {
@@ -1879,7 +1955,7 @@ async function maybeAutoload(): Promise<void> {
   const arm = await devAnimateArmSpace().catch(() => null)
   if (arm !== null && arm !== '') armSpace = Number(arm)
   render()
-  await ensureLibrary(template)
+  await ensurePreviewSource()
   await runPreview()
   render()
 
@@ -1914,11 +1990,9 @@ async function maybeAutoload(): Promise<void> {
   const autoexport = await devAutoexport().catch(() => null)
   if (autoexport !== null) {
     if (autoexport === 'without' || autoexport === 'with') exportSkin = autoexport === 'with'
-    stopPreview() // settle the viewport so no playback re-render closes the modal
-    activeStep = STEPS.findIndex((s) => s.id === StepId.Export)
-    render()
+    goToStep(StepId.Export)
     document.querySelector<HTMLDialogElement>('#export-modal')?.showModal()
   }
 }
 // Fire-and-forget at the entry module's end; nothing runs after it.
-await maybeAutoload()
+await act(maybeAutoload)

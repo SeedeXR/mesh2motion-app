@@ -252,3 +252,42 @@ test('playback transport plays, pauses, and seeks', async ({ page }) => {
   await page.evaluate(() => (window as unknown as { __viewport: { seek: (t: number) => void } }).__viewport.seek(0.5))
   expect(Math.abs((await time()) - 0.5)).toBeLessThan(0.01)
 })
+
+// `show` lifts a mesh so it stands on the grid; the solver works in the file's
+// own coordinates. A click must report the latter, or the rig is fitted beside
+// the mesh. The shark's lowest point is y = -0.72, so its middle is near y = 0.
+test('a marker click reports mesh coordinates, not grid coordinates', async ({ page }) => {
+  await page.route('**/model.glb', (route) =>
+    route.fulfill({ path: 'assets/models/model-shark.glb', contentType: 'model/gltf-binary' })
+  )
+  await page.setViewportSize({ width: 1200, height: 800 })
+  await page.goto('/e2e/viewport-layout-harness.html')
+  await page.waitForFunction(() => (window as unknown as Record<string, unknown>).__ready === true, {
+    timeout: 30_000
+  })
+  const bounds = await page.evaluate(async () => {
+    const w = window as unknown as {
+      __viewport: import('../app/src/viewport/scene').Viewport
+      __picked: number[][]
+    }
+    const contents = await w.__viewport.show(await (await fetch('/model.glb')).arrayBuffer())
+    w.__viewport.setView('right')
+    w.__picked = []
+    w.__viewport.beginMarkerPlacement({ onPlace: (p) => w.__picked.push(p), onMove: () => {} })
+    return { min: contents.bounds.min.y, max: contents.bounds.max.y }
+  })
+  await page.waitForTimeout(300)
+  const box = await page.locator('.viewport canvas').boundingBox()
+  if (box === null) throw new Error('no canvas box')
+  const at = [box.x + box.width / 2, box.y + box.height / 2] as const
+
+  await page.keyboard.down('Alt') // Alt+left orbits; it must not drop a marker
+  await page.mouse.click(...at)
+  await page.keyboard.up('Alt')
+  await page.mouse.click(...at)
+
+  const picked = await page.evaluate(() => (window as unknown as { __picked: number[][] }).__picked)
+  expect(picked).toHaveLength(1)
+  const middle = (bounds.min + bounds.max) / 2
+  expect(Math.abs((picked[0]?.[1] ?? NaN) - middle)).toBeLessThan((bounds.max - bounds.min) * 0.15)
+})
