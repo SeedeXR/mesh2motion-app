@@ -43,7 +43,7 @@
 //! lowers them twice and drives them into the body. The offset is the arc from
 //! the source's rest direction to the target's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use glam::{Mat3, Quat, Vec3};
 
@@ -634,38 +634,63 @@ fn move_translations(
             .copied()
             .unwrap_or(Quat::IDENTITY)
     };
+    // Two tracks on one bone is not a valid file; the last speaks.
+    let track_of: HashMap<usize, &TranslationTrack> = tracks
+        .iter()
+        .filter(|t| t.times.len() == t.translations.len() && !t.times.is_empty())
+        .map(|t| (t.bone, t))
+        .collect();
+    let drives: HashSet<usize> = driver.iter().copied().flatten().collect();
+
     let mut out = Vec::new();
-    for track in tracks {
-        if track.times.len() != track.translations.len() {
-            continue;
-        }
-        let Some(&target_bone) = mapping.get(&track.bone) else {
+    for (target_bone, from) in driver.iter().enumerate() {
+        let (Some(from), Some(&target_rest_offset)) = (*from, target_rest.local.get(target_bone))
+        else {
             continue;
         };
-        // Two tracks on one bone is not a valid file; only its driver speaks.
-        if driver.get(target_bone) != Some(&Some(track.bone)) {
-            continue;
-        }
-        let Some(&source_rest_offset) = source_rest.local.get(track.bone) else {
+        // The bone itself, and every bone above it that the target has no
+        // counterpart for: a rig rooted at its hips travels when a library
+        // moves its `root`.
+        // ponytail: offsets are summed, so a hidden root that turns while it
+        // travels does not swing the bone round it. Pose the chain if one does.
+        let parent = |bone: &usize| source.parents.get(*bone).copied().flatten();
+        let moving: Vec<(&TranslationTrack, Vec3, Mat3)> = std::iter::once(from)
+            .chain(
+                std::iter::successors(parent(&from), parent)
+                    .take(source.parents.len())
+                    .take_while(|bone| !drives.contains(bone)),
+            )
+            .filter_map(|bone| {
+                let rest = *source_rest.local.get(bone)?;
+                Some((
+                    *track_of.get(&bone)?,
+                    rest,
+                    Mat3::from_quat(frame(source_rest, bone)),
+                ))
+            })
+            .collect();
+        let Some(times) = moving.iter().map(|m| &m.0.times).max_by_key(|t| t.len()) else {
             continue;
         };
-        let Some(&target_rest_offset) = target_rest.local.get(target_bone) else {
-            continue;
-        };
-        let carry = Mat3::from_quat(frame(target_rest, target_bone).inverse())
-            * change
-            * Mat3::from_quat(frame(source_rest, track.bone));
+        let into_target = Mat3::from_quat(frame(target_rest, target_bone).inverse()) * change;
         out.push(TranslationTrack {
             bone: target_bone,
-            times: track.times.clone(),
-            translations: track
-                .translations
+            times: times.clone(),
+            translations: times
                 .iter()
-                .map(|&at| target_rest_offset + carry * (at - source_rest_offset))
+                .map(|&time| {
+                    let offset: Vec3 = moving
+                        .iter()
+                        .map(|(track, rest, frame)| {
+                            let at = sample(&track.times, &track.translations, time, Vec3::lerp);
+                            *frame * (at.unwrap_or(*rest) - *rest)
+                        })
+                        .sum();
+                    target_rest_offset + into_target * offset
+                })
                 .collect(),
         });
     }
-    out.sort_by_key(|t| t.bone);
     out
 }
 

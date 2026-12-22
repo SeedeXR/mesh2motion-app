@@ -74,7 +74,9 @@ const TRIANGLES: u64 = 4;
 /// `per_primitive` gives the skin for each **triangle** primitive of the model,
 /// in the order the reader visits them (meshes in index order, primitives in
 /// index order) — the same order the bind's merged mesh was built in, so the
-/// weights line up. `node_worlds` is every node's world transform. A mismatch between the vertex counts here and in the file is
+/// weights line up. `node_worlds` is where each node's mesh stands
+/// ([`super::Document::mesh_transforms`]). A mismatch between the vertex counts
+/// here and in the file is
 /// an error, never a silent misalignment.
 ///
 /// # Errors

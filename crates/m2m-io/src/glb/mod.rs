@@ -426,6 +426,38 @@ impl Document {
         world.into_iter().map(Option::unwrap_or_default).collect()
     }
 
+    /// Where each node's mesh stands in the world.
+    ///
+    /// Its node's own transform, except under a skin: glTF then ignores the node
+    /// and lets the joints place the mesh. Exporters leave anything on such a
+    /// node, so believing it lays a giraffe on its side next to its skeleton.
+    // ponytail: one matrix per mesh, which holds while the file rests in its bind
+    // pose. One saved mid-pose keeps its node's; skin each vertex if that matters.
+    pub fn mesh_transforms(&self) -> Vec<glam::Mat4> {
+        let world = self.world_transforms();
+        let placed = |node: &Node| {
+            let skin = self.skins.get(node.skin?)?;
+            let mut binds = skin
+                .joints
+                .iter()
+                .zip(&skin.inverse_bind_matrices)
+                .filter_map(|(&joint, bind)| {
+                    Some(*world.get(joint)? * glam::Mat4::from_cols_array(bind))
+                });
+            let first = binds.next()?;
+            let slack = 1e-3
+                * first
+                    .to_cols_array()
+                    .iter()
+                    .fold(1.0, |m: f32, v| m.max(v.abs()));
+            (first.is_finite() && binds.all(|bind| bind.abs_diff_eq(first, slack))).then_some(first)
+        };
+        let nodes = self.nodes.iter().zip(&world);
+        nodes
+            .map(|(node, world)| placed(node).unwrap_or(*world))
+            .collect()
+    }
+
     /// How many distinct glTF meshes the primitives came from.
     pub fn mesh_count(&self) -> usize {
         let mut seen: Vec<usize> = self.primitives.iter().map(|p| p.mesh).collect();

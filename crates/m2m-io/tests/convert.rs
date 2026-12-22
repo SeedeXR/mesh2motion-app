@@ -646,6 +646,25 @@ fn two_geometries_on_one_model_do_not_share_a_skin() {
     }
 }
 
+/// Four shipped characters carry a leftover quarter turn on their mesh node.
+#[test]
+fn a_skin_places_its_mesh_whatever_the_node_says() {
+    let mut document = document();
+    let node = document.nodes.iter().position(|n| n.skin.is_some());
+    let node = node.expect("a skinned mesh");
+    let before = document.mesh_transforms()[node];
+    document.nodes[node].transform.rotation = [0.707, 0.0, 0.0, 0.707];
+    assert!(document.mesh_transforms()[node].abs_diff_eq(before, 1e-5));
+    assert!(!document.world_transforms()[node].abs_diff_eq(before, 1e-3));
+
+    // Without the skin, the node is all there is.
+    document.nodes[node].skin = None;
+    assert_eq!(
+        document.mesh_transforms()[node],
+        document.world_transforms()[node]
+    );
+}
+
 /// Chains as deep as a file likes, without a stack to overflow.
 #[test]
 fn a_very_deep_node_chain_is_resolved() {

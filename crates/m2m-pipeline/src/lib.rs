@@ -1461,7 +1461,7 @@ pub fn export_glb(
     Ok(m2m_io::glb::graft::graft_skin(
         model,
         &bones,
-        &document.world_transforms(),
+        &document.mesh_transforms(),
         &per_primitive,
         animation.as_ref(),
     )?)
@@ -2596,7 +2596,7 @@ fn fbx_source_shading(model: &[u8]) -> FbxShading {
     let Ok(document) = m2m_io::import::load(model) else {
         return empty;
     };
-    let world = document.world_transforms();
+    let world = document.mesh_transforms();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
     let (mut all_normals, mut all_uvs) = (true, true);
@@ -2713,7 +2713,7 @@ fn rest_pose(document: &m2m_io::glb::Document, name: &str) -> Result<TemplateRes
 
 /// A document's geometry as one mesh in world space.
 fn mesh_of(document: &m2m_io::glb::Document) -> m2m_core::mesh::Mesh {
-    let world = document.world_transforms();
+    let world = document.mesh_transforms();
     let mut mesh = m2m_core::mesh::Mesh::default();
     for primitive in &document.primitives {
         let transform = primitive
@@ -2738,6 +2738,58 @@ mod tests {
     fn model(relative: &str) -> Vec<u8> {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/").to_owned() + relative;
         std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
+    }
+
+    /// A Mixamo rig starts at its hips, so the library's `root` has no bone of its
+    /// own there. A clip that travels by moving `root` must still travel.
+    #[test]
+    fn a_rig_without_a_root_bone_still_travels() {
+        let library = m2m_io::glb::read(&library()).expect("reads");
+        let own = super::skeleton_from_import(&model(
+            "test-files/retarget testing/mixamo-sample-rig.glb",
+        ))
+        .expect("the sample is rigged");
+        let fitted = fit("human", &model("models/model-human.glb")).expect("fits");
+        // How far the hips end from where they began, in body heights.
+        let travel = |skeleton: &super::FittedSkeleton, hips: &str| {
+            let clip = super::retarget_clip(&library, skeleton, "Roll_RM", false, 50.0)
+                .expect("retargets");
+            let heights = skeleton.positions.iter().map(|p| p[1]);
+            let height =
+                heights.clone().fold(f32::MIN, f32::max) - heights.fold(f32::MAX, f32::min);
+            let moved = |bone: usize| {
+                let track = clip
+                    .channels
+                    .iter()
+                    .find(|c| c.node == bone && c.path == m2m_io::glb::Path::Translation);
+                track.map_or(glam::Vec3::ZERO, |t| {
+                    let end = t.values.len() - 3;
+                    let world = super::world_rotations(skeleton);
+                    let parent = skeleton.parents[bone].map_or(glam::Quat::IDENTITY, |p| world[p]);
+                    parent
+                        * (glam::Vec3::from_slice(&t.values[end..])
+                            - glam::Vec3::from_slice(&t.values[..3]))
+                })
+            };
+            let hips = skeleton
+                .bones
+                .iter()
+                .position(|b| b.contains(hips))
+                .expect("hips");
+            let mut at = Some(hips);
+            let mut sum = glam::Vec3::ZERO;
+            while let Some(bone) = at {
+                sum += moved(bone);
+                at = skeleton.parents[bone];
+            }
+            sum / height
+        };
+        let (ours, theirs) = (travel(&fitted, "pelvis"), travel(&own, "Hips"));
+        assert!(ours.length() > 1.0, "the clip should travel: {ours}");
+        assert!(
+            ours.distance(theirs) < 0.15 * ours.length(),
+            "{ours} against {theirs}"
+        );
     }
 
     /// `swing_only` removes rotation about its axis and keeps rotation across it.
