@@ -82,7 +82,12 @@ pub fn fbx_to_gltf(scene: &Scene) -> Result<glb::Document, FbxError> {
         nodes.push(glb::Node {
             name: source.name.clone(),
             parent: source.parent.and_then(|p| index.get(&p).copied()),
-            transform: node_transform(source.local, source.parent.is_none(), to_gltf),
+            transform: node_transform(
+                source.local,
+                transform::local_rotation(&source.transform),
+                source.parent.is_none(),
+                to_gltf,
+            ),
             skin: None,
         });
     }
@@ -226,16 +231,20 @@ pub fn fbx_to_gltf(scene: &Scene) -> Result<glb::Document, FbxError> {
 }
 
 /// A model's local matrix as its glTF node carries it. A root also takes on the
-/// scene's unit and up axis.
-fn node_transform(local: DMat4, root: bool, to_gltf: DMat4) -> glb::Trs {
+/// scene's unit and up axis. `turn` is the model's own, for when `local` is scaled
+/// to nothing and has no direction left to decompose.
+fn node_transform(local: DMat4, turn: DMat4, root: bool, to_gltf: DMat4) -> glb::Trs {
     let (mut scale, mut rotation, mut translation) = local.to_scale_rotation_translation();
+    if !rotation.is_finite() {
+        rotation = DQuat::from_mat4(&turn);
+    }
     if root {
         let (unit, upright, _) = to_gltf.to_scale_rotation_translation();
         scale *= unit;
         translation = to_gltf.transform_point3(translation);
         rotation = upright * rotation;
     }
-    // A bone scaled to nothing has no direction left to decompose.
+    // The file's own angles may not be numbers.
     if !rotation.is_finite() {
         rotation = DQuat::IDENTITY;
     }
@@ -259,6 +268,7 @@ fn read_clips(
     to_gltf: DMat4,
 ) -> Vec<glb::Clip> {
     let (clips, _) = animation::playable(scene, models);
+    let mut budget = animation::MAX_ADDED_KEYS;
     let convert = |clip: animation::Clip| {
         // Translation, rotation, scale: the tracks of one model, in file order.
         let mut order = Vec::new();
@@ -280,6 +290,7 @@ fn read_clips(
                 node,
                 &nodes[node],
                 to_gltf,
+                &mut budget,
             ))
         });
         glb::Clip {
@@ -301,6 +312,7 @@ fn read_channels(
     node: usize,
     rest: &glb::Node,
     to_gltf: DMat4,
+    budget: &mut usize,
 ) -> Vec<glb::Channel> {
     let mut times: Vec<f32> = tracks
         .iter()
@@ -309,6 +321,23 @@ fn read_channels(
         .collect();
     times.sort_by(f32::total_cmp);
     times.dedup();
+    // Turning about a pivot moves the node along an arc, which needs keys of its own.
+    let chain = &model.transform;
+    let pivots = [
+        chain.rotation_pivot,
+        chain.scaling_pivot,
+        chain.scaling_offset,
+    ];
+    if tracks[1].is_some() && pivots.iter().any(|&p| p != DVec3::ZERO) {
+        let mut arc = Vec::with_capacity(times.len());
+        for pair in times.windows(2) {
+            let gap = pair[1] - pair[0];
+            let pieces = animation::pieces(f64::from(gap), budget);
+            arc.extend((0..pieces).map(|i| pair[0] + gap * i as f32 / pieces as f32));
+        }
+        arc.extend(times.last());
+        times = arc;
+    }
 
     let parent = model.parent.and_then(|id| models.get(id));
     let parent = parent.map(|p| transform::ParentTransform {
@@ -323,7 +352,7 @@ fn read_channels(
             let track = tracks[slot].as_ref()?;
             Some(sample(track, time, &mut cursors[slot]))
         };
-        let mut data = model.transform.clone();
+        let mut data = model.transform;
         if let Some([x, y, z, _]) = at(0) {
             data.translation = DVec3::new(x, y, z);
         }
@@ -331,9 +360,11 @@ fn read_channels(
         if let Some([x, y, z, _]) = at(2) {
             data.scale = DVec3::new(x, y, z);
         }
-        // The same fallback as the rest pose, for a parent scaled to nothing.
-        let local = transform::generate_rotated(&data, turn, parent).unwrap_or(DMat4::IDENTITY);
-        let mut key = node_transform(local, parent.is_none(), to_gltf);
+        // A parent resting at no scale has nothing to pass on, but may grow.
+        let local = transform::generate_rotated(&data, turn, parent)
+            .or_else(|| transform::generate_rotated(&data, turn, None))
+            .unwrap_or(DMat4::IDENTITY);
+        let mut key = node_transform(local, turn, parent.is_none(), to_gltf);
         // Neighbouring turns on one side, or a player takes the long way round.
         let turn = glam::Quat::from_array(key.rotation);
         let before = keys

@@ -60,6 +60,10 @@ const MAX_KEYS_PER_CURVE: usize = 262_144;
 /// adjacent keys, which is already far past anything an animation contains.
 const MAX_SUBDIVISION: usize = 1024;
 
+/// Most keys one scene may gain from [`pieces`]. Hours of eased animation, and far
+/// from what a crafted file could otherwise ask for.
+pub(crate) const MAX_ADDED_KEYS: usize = 1 << 20;
+
 /// FBX counts time in units of 1/46186158000 of a second.
 ///
 /// The constant is exact, not a rounding: it is 46186158000 = 2^4 × 3^4 × 5^3
@@ -196,6 +200,11 @@ impl CurveNode {
 
 /// Reads every clip in the scene.
 pub fn parse_all(scene: &Scene, models: &ModelTree) -> (Vec<Clip>, AnimationReport) {
+    parse(scene, models, false)
+}
+
+/// [`parse_all`], with each clip's times counted from its own first key if `rebase`.
+fn parse(scene: &Scene, models: &ModelTree, rebase: bool) -> (Vec<Clip>, AnimationReport) {
     let mut report = AnimationReport::default();
     let nodes = curve_nodes(scene, &mut report);
 
@@ -225,7 +234,7 @@ pub fn parse_all(scene: &Scene, models: &ModelTree) -> (Vec<Clip>, AnimationRepo
             report.extra_layers_skipped += layers.len().saturating_sub(1);
             let tracks: Vec<Track> = layers
                 .first()
-                .map(|&layer| layer_tracks(scene, models, &nodes, layer, &mut report))
+                .map(|&layer| layer_tracks(scene, models, &nodes, layer, rebase, &mut report))
                 .unwrap_or_default();
             // three.js passes duration -1 and lets AnimationClip.resetDuration
             // take the longest track's last key; an empty clip gets zero.
@@ -246,22 +255,13 @@ pub fn parse_all(scene: &Scene, models: &ModelTree) -> (Vec<Clip>, AnimationRepo
 /// The clips a player can be offered: each moves something, starts at zero, and
 /// has a name of its own, because the app picks clips by name.
 pub fn playable(scene: &Scene, models: &ModelTree) -> (Vec<Clip>, AnimationReport) {
-    let (mut clips, report) = parse_all(scene, models);
+    let (mut clips, report) = parse(scene, models, true);
     let mut taken = HashSet::new();
     for (i, clip) in clips.iter_mut().enumerate() {
         clip.tracks.retain(|t| !t.times.is_empty());
         if clip.tracks.is_empty() {
             continue;
         }
-        // A take cut from the middle of a timeline keeps that timeline's times.
-        let firsts = clip.tracks.iter().map(|t| t.times[0]);
-        let start = firsts.fold(f32::INFINITY, f32::min);
-        for time in clip.tracks.iter_mut().flat_map(|t| &mut t.times) {
-            *time -= start;
-        }
-        clip.duration = clip.tracks.iter().fold(0.0, |longest: f64, t| {
-            longest.max(t.times.last().copied().unwrap_or(0.0).into())
-        });
         if clip.name.is_empty() {
             clip.name = "Take".into();
         }
@@ -313,6 +313,7 @@ fn attach_curve(
     curve: &Object,
     scene: &Scene,
     nodes: &mut HashMap<i64, CurveNode>,
+    budget: &mut usize,
     report: &mut AnimationReport,
 ) {
     let times: Vec<f64> = curve
@@ -349,8 +350,6 @@ fn attach_curve(
         values.truncate(MAX_KEYS_PER_CURVE);
     }
 
-    let (times, values) = between_keys(curve, times, values);
-
     // The connection's property name carries the axis: `d|X`, `d|Y`, `d|Z`.
     let parent = scene.links.get(&curve.id).and_then(|l| l.parents.first());
     let axis = parent.and_then(|p| p.property.as_deref()).and_then(|p| {
@@ -366,11 +365,25 @@ fn attach_curve(
     });
     match (parent, axis) {
         (Some(parent), Some(axis)) => match nodes.get_mut(&parent.id) {
-            Some(node) => node.axes[axis] = Some(Curve { times, values }),
+            Some(node) => {
+                let (times, values) = between_keys(curve, times, values, budget);
+                node.axes[axis] = Some(Curve { times, values });
+            }
             None => report.unattached_curves += 1,
         },
         _ => report.unattached_curves += 1,
     }
+}
+
+/// How many straight pieces a curved gap between two keys, in seconds, is cut into:
+/// one a frame, up to sixteen, which stays within 0.3% of a cubic. What that adds
+/// comes off the scene's `budget`; with none left, gaps stay whole.
+pub(crate) fn pieces(gap: f64, budget: &mut usize) -> usize {
+    // A hair under, so a gap of one frame is not rounded up to two.
+    let wanted = (gap * 30.0 - 0.01).ceil().clamp(1.0, 16.0) as usize;
+    let pieces = wanted.min(*budget + 1);
+    *budget -= pieces - 1;
+    pieces
 }
 
 /// Adds the keys that make straight lines follow a stepped or eased curve.
@@ -380,13 +393,16 @@ fn attach_curve(
 /// writes them, gain none.
 // ponytail: weighted tangents are read as unweighted, and "constant, next" as
 // plain constant. Read the weights if a file's easing is visibly off.
-fn between_keys(curve: &Object, times: Vec<f64>, values: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+fn between_keys(
+    curve: &Object,
+    times: Vec<f64>,
+    values: Vec<f64>,
+    budget: &mut usize,
+) -> (Vec<f64>, Vec<f64>) {
     const CONSTANT: i64 = 0x2;
     const CUBIC: i64 = 0x8;
     /// How long a step takes. Short of a frame, and still distinct as an `f32`.
     const STEP: f64 = 1e-3;
-    /// Sixteen lines stay within 0.3% of a cubic, and bound what a file can ask for.
-    const MOST: f64 = 16.0;
 
     let array = |name: &str| curve.node.child(name).and_then(|n| n.properties.first());
     let whole = |name| {
@@ -422,13 +438,13 @@ fn between_keys(curve: &Object, times: Vec<f64>, values: Vec<f64>) -> (Vec<f64>,
         };
         let gap = end - start;
         let flag = flags.get(attribute).copied().unwrap_or(0);
-        if flag & CONSTANT != 0 && gap > STEP {
+        if flag & CONSTANT != 0 && gap > STEP && *budget > 0 {
+            *budget -= 1;
             add(end - STEP, from);
         } else if flag & CUBIC != 0 {
             let slope = |k| slopes.get(attribute * 4 + k).copied().unwrap_or(0.0) * gap;
             let (leaving, arriving) = (slope(0), slope(1));
-            // A hair under, so a gap of one frame is not rounded up to two.
-            let pieces = (gap * 30.0 - 0.01).ceil().clamp(1.0, MOST) as usize;
+            let pieces = pieces(gap, budget);
             for piece in 1..pieces {
                 let t = piece as f64 / pieces as f64;
                 let (t2, t3) = (t * t, t * t * t);
@@ -450,8 +466,9 @@ fn curve_nodes(scene: &Scene, report: &mut AnimationReport) -> HashMap<i64, Curv
         .filter_map(|o| classify_curve_node(o, report))
         .collect();
 
+    let mut budget = MAX_ADDED_KEYS;
     for curve in scene.objects_of_kind("AnimationCurve") {
-        attach_curve(curve, scene, &mut nodes, report);
+        attach_curve(curve, scene, &mut nodes, &mut budget, report);
     }
     nodes
 }
@@ -462,10 +479,26 @@ fn layer_tracks(
     models: &ModelTree,
     nodes: &HashMap<i64, CurveNode>,
     layer: i64,
+    rebase: bool,
     report: &mut AnimationReport,
 ) -> Vec<Track> {
+    // Taken off while times are still `f64`: ten hours into a timecode, an `f32`
+    // cannot tell a stepped key from the one it follows.
+    let children = scene.children_of(layer, Some("AnimationCurveNode"));
+    let curves = children.iter().filter_map(|id| nodes.get(id));
+    let curves = curves.flat_map(|node| node.axes.iter().flatten());
+    let first = curves
+        .flat_map(|c| &c.times)
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let origin = if rebase && first.is_finite() {
+        first
+    } else {
+        0.0
+    };
+
     let mut tracks = Vec::new();
-    for child in scene.children_of(layer, Some("AnimationCurveNode")) {
+    for child in children {
         let Some(node) = nodes.get(&child) else {
             continue;
         };
@@ -499,6 +532,7 @@ fn layer_tracks(
                 TrackKind::Position,
                 node,
                 model.transform.translation,
+                origin,
                 report,
             )),
             Channel::Scale => Some(vector_track(
@@ -506,9 +540,10 @@ fn layer_tracks(
                 TrackKind::Scale,
                 node,
                 model.transform.scale,
+                origin,
                 report,
             )),
-            Channel::Rotation => rotation_track(model_id, node, model, report),
+            Channel::Rotation => rotation_track(model_id, node, model, origin, report),
         };
         if let Some(track) = track {
             tracks.push(track);
@@ -538,6 +573,7 @@ fn vector_track(
     kind: TrackKind,
     node: &CurveNode,
     initial: DVec3,
+    origin: f64,
     report: &mut AnimationReport,
 ) -> Track {
     let times = merged_times(node);
@@ -563,7 +599,7 @@ fn vector_track(
     Track {
         model,
         kind,
-        times: times.into_iter().map(|t| t as f32).collect(),
+        times: times.into_iter().map(|t| (t - origin) as f32).collect(),
         values,
     }
 }
@@ -611,7 +647,7 @@ fn sample(curve: &Curve, time: f64, from: &mut usize) -> f64 {
 /// An axis with no curve holds the Model's own resting value throughout —
 /// which is why a rotation track needs `Lcl_Rotation` and not just the curves.
 fn synchronise(curve: Option<&Curve>, times: &[f64], initial: f64) -> Vec<f64> {
-    let Some(curve) = curve else {
+    let Some(curve) = curve.filter(|c| !c.values.is_empty()) else {
         return vec![initial; times.len()];
     };
     // Compare the TIMES, not just their count. The legacy checks only
@@ -694,6 +730,7 @@ fn rotation_track(
     model: i64,
     node: &CurveNode,
     model_data: &crate::fbx::model::Model,
+    origin: f64,
     report: &mut AnimationReport,
 ) -> Option<Track> {
     let times = merged_times(node);
@@ -788,7 +825,22 @@ fn rotation_track(
     Some(Track {
         model,
         kind: TrackKind::Quaternion,
-        times: out_times.into_iter().map(|t| t as f32).collect(),
+        times: out_times.into_iter().map(|t| (t - origin) as f32).collect(),
         values,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pieces;
+
+    /// Without this, 170 capped curves of eased keys ask for 11 GB.
+    #[test]
+    fn added_keys_come_out_of_one_budget() {
+        let mut budget = 20;
+        assert_eq!(pieces(10.0, &mut budget), 16);
+        assert_eq!(pieces(10.0, &mut budget), 6, "what is left");
+        assert_eq!(pieces(10.0, &mut budget), 1, "spent");
+        assert_eq!(pieces(1.0 / 30.0, &mut 20), 1, "one frame is not cut");
+    }
 }

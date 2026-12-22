@@ -99,6 +99,8 @@ Baseline before any change: fmt, clippy, `cargo test --workspace`, tsc, vitest, 
 - [x] H11 FBX clips: keys go through the rest pose's own transform chain (pivots, mirrored
       scale, inherit type); stepped and eased keys match Maya 2027; takes start at zero,
       with unique names; layers and facial shapes that are not carried are announced.
+- [x] H12 FBX clips: an empty curve rests, a vanishing part doesn't spin, late timecodes keep
+      their steps, hinges stay put, children of hidden parents move, added keys are capped.
 - Not a bug: an attribute with neither view nor sparse data; `gltf` rejects the file.
 
 ## Decided against

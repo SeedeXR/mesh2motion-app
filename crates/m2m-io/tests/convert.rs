@@ -898,6 +898,92 @@ fn eased_and_stepped_keys_play_as_maya_plays_them() {
     }
 }
 
+/// Channel, property, and each axis's `(times, values)`.
+type CurveNode<'a> = (&'a str, &'a str, [(&'a str, &'a str); 3]);
+
+/// One model under `parent`, with a clip of the given curve nodes on it.
+fn clip_on(parent: &str, model: &str, nodes: &[CurveNode]) -> glb::Document {
+    let mut objects = format!(
+        "Model: 1, \"Model::parent\", \"Null\" {{\nProperties70:  {{\n{parent}\n}}\n}}\n\
+         Model: 2, \"Model::child\", \"Null\" {{\nProperties70:  {{\n{model}\n}}\n}}\n{TAKE}"
+    );
+    let mut connections = vec![(1, 0, ""), (2, 1, ""), (101, 100, "")];
+    for (i, (channel, property, keys)) in nodes.iter().enumerate() {
+        let id = 200 + 10 * i as i64;
+        objects += &curves(id, channel, *keys, "");
+        connections.extend(driven(id, 101, 2, property));
+    }
+    ascii(&objects, &connections, "")
+}
+
+/// Each key of the child's `path`, or none if the clip leaves it alone.
+fn keys(document: &glb::Document, path: glb::Path) -> Vec<Vec<f32>> {
+    let channels = &document.clips[0].channels;
+    let channel = channels.iter().find(|c| c.path == path);
+    let width = path.stride().unwrap();
+    channel.map_or(Vec::new(), |c| {
+        c.values.chunks(width).map(<[f32]>::to_vec).collect()
+    })
+}
+
+#[test]
+fn an_axis_with_no_keys_rests() {
+    let nodes = [(
+        "S",
+        "Lcl Scaling",
+        [("0,1", "1,2"), ("0,1", "1,2"), ("", "")],
+    )];
+    let scales = keys(&clip_on("", "", &nodes), glb::Path::Scale);
+    assert_eq!(scales, [[1.0, 1.0, 1.0], [2.0, 2.0, 1.0]]);
+}
+
+#[test]
+fn a_part_shrinking_to_nothing_does_not_spin() {
+    let turned = "P: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",0,0,90";
+    let nodes = [("S", "Lcl Scaling", [("0,1", "1,0"); 3])];
+    let document = clip_on("", turned, &nodes);
+    assert_eq!(keys(&document, glb::Path::Scale)[1], [0.0; 3]);
+    assert!(keys(&document, glb::Path::Rotation).is_empty());
+}
+
+#[test]
+fn a_step_survives_ten_hours_of_timecode() {
+    let times = ("36000,36000.999,36001", "0,0,90");
+    let nodes = [("T", "Lcl Translation", [times; 3])];
+    let document = clip_on("", "", &nodes);
+    let times = &document.clips[0].channels[0].times;
+    assert_eq!(times[0], 0.0);
+    assert!(
+        (times[1] - 0.999).abs() < 1e-5 && (times[2] - 1.0).abs() < 1e-5,
+        "{times:?}"
+    );
+}
+
+/// A door turns about its hinge, so the hinge stays put all the way round.
+#[test]
+fn a_hinge_stays_put_between_keys() {
+    let hinge = "P: \"RotationPivot\", \"Vector3D\", \"Vector\", \"\",50,0,0";
+    let still = ("0,1", "0,0");
+    let nodes = [("R", "Lcl Rotation", [still, still, ("0,1", "0,170")])];
+    let document = clip_on("", hinge, &nodes);
+    let moved = keys(&document, glb::Path::Translation);
+    let turned = keys(&document, glb::Path::Rotation);
+    assert!(moved.len() > 10, "{} keys", moved.len());
+    for (at, turn) in moved.iter().zip(&turned) {
+        let hinge =
+            glam::Quat::from_slice(turn) * (glam::Vec3::X * 50.0) + glam::Vec3::from_slice(at);
+        assert!(hinge.distance(glam::Vec3::X * 50.0) < 1e-3, "{hinge}");
+    }
+}
+
+#[test]
+fn a_child_of_a_hidden_parent_keeps_its_motion() {
+    let hidden = "P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",0,0,0";
+    let nodes = [("T", "Lcl Translation", [("0,1", "1,2"); 3])];
+    let moved = keys(&clip_on(hidden, "", &nodes), glb::Path::Translation);
+    assert_eq!(moved, [[1.0; 3], [2.0; 3]]);
+}
+
 /// The offered clips are the playable ones, each under a name of its own.
 #[test]
 fn a_take_with_no_keys_is_neither_offered_nor_converted() {
@@ -937,7 +1023,7 @@ fn motion_on_a_skinned_node_still_moves_its_children() {
     let hips = document.clips[0].channels[0].node;
     document.nodes[hips].parent = Some(mesh);
     document.clips[0].channels[0].node = mesh;
-    let before = document.nodes[mesh].transform.clone();
+    let before = document.nodes[mesh].transform;
     document.bake_skinned_meshes();
     assert!(
         document.nodes[mesh].skin.is_none(),
@@ -1009,7 +1095,7 @@ fn baking_flattens_skinned_nodes_for_display() {
     prop.transform.translation = [1.0, 2.0, 3.0];
     let prop_index = document.nodes.len();
     document.nodes.push(prop);
-    let prop_local = document.nodes[prop_index].transform.clone();
+    let prop_local = document.nodes[prop_index].transform;
     let prop_world = document.world_transforms()[prop_index];
     document.bake_skinned_meshes();
     let after = document.world_transforms()[prop_index];
