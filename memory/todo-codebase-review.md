@@ -24,49 +24,71 @@ Baseline before any change: fmt, clippy, `cargo test --workspace`, tsc, vitest, 
 - [x] A13 Failed import discarded the model already loaded.
 
 ## B. Pipeline and retarget
-- [ ] B1 Rigged import: joints not parents-first (Mixamo FBX fails), only `skins[0]` read.
-- [ ] B2 Structural/duplicate mapping resolved by HashMap order (nondeterministic).
-- [ ] B3 Pelvis translation applied in the wrong frame on imported rigs.
-- [ ] B4 A-pose arms over-rotate; `orient` has no effect on deformation.
-- [ ] B5 Mirror: only `_l/_r` names, and translation never mirrored.
-- [ ] B6 Arm-Space rotates about the wrong axis; only `upperarm_l/r`.
-- [ ] B7 GLB export: one set of inverse binds for nodes with different transforms.
-- [ ] B8 Re-rig keeps old clips and `JOINTS_1/WEIGHTS_1`.
-- [ ] B9 Unskinned parts of a rigged model get zero weights.
+- [x] B1 Rigged import: joints not parents-first (Mixamo FBX fails), only `skins[0]` read.
+- [x] B2 Structural/duplicate mapping resolved by HashMap order (nondeterministic).
+- [x] B3 Pelvis translation applied in the wrong frame on imported rigs.
+- [x] B4 A-pose arms over-rotate; `orient` has no effect on deformation.
+- [x] B5 Mirror: only `_l/_r` names, and translation never mirrored.
+- [x] B6 Arm-Space rotates about the wrong axis; only `upperarm_l/r`.
+- [x] B7 GLB export: one set of inverse binds for nodes with different transforms.
+- [x] B8 Re-rig keeps old clips and `JOINTS_1/WEIGHTS_1`.
+- [x] B9 Unskinned parts of a rigged model get zero weights.
 
 ## C. Fit, automap, core
-- [ ] C1 Giraffe and crow can never auto-fit (one-bone spine).
-- [ ] C2 Mixamo namespace variants and finger-less rigs miss the name table.
-- [ ] C3 Swinging a limb leaves its descendants behind.
-- [ ] C4 Marker scale explodes with little height spread.
-- [ ] C5 Geodesic fields solved for bones that cannot hold weight (benchmark it).
-- [ ] C6 Non-finite / far-away joint hangs `seed_nodes`.
-- [ ] C7 Dead code: ground_bone, ankle_height, symmetry_error, match_chains.
+- [x] C1 Giraffe and crow can never auto-fit (one-bone spine).
+- [x] C2 Mixamo namespace variants and finger-less rigs miss the name table.
+- [x] C3 Swinging a limb leaves its descendants behind.
+- [x] C4 Marker scale explodes with little height spread.
+- [x] C5 Geodesic fields solved for bones that cannot hold weight (benchmark it).
+- [x] C6 Non-finite / far-away joint hangs `seed_nodes`.
+- [x] C7 Dead code: ground_bone, ankle_height, symmetry_error, match_chains.
 
 ## D. MCP, bridge, Blender tools
-- [ ] D1 `compare_to_reference`: `-vsync` gone from ffmpeg, wrong sampling.
-- [ ] D2 `render_views` orbit axis; animation camera behind the model.
-- [ ] D3 `render_animation` fps ignores the frame step.
-- [ ] D4 Temp folders left behind on failure.
-- [ ] D5 Add-on: idle client blocks, dead thread shown running, render settings, token.
+- [x] D1 `compare_to_reference`: `-vsync` gone from ffmpeg, wrong sampling.
+- [x] D2 `render_views` orbit axis; animation camera behind the model.
+- [x] D3 `render_animation` fps ignores the frame step.
+- [x] D4 Temp folders left behind on failure.
+- [x] D5 Add-on: idle client blocks, dead thread shown running, render settings, token.
 
 ## E. m2m-io
-- [ ] E1 `accessor_is`: unbounded sparse count, short stride panics.
-- [ ] E2 `world_transforms` recursion overflows the stack on a deep chain.
-- [ ] E3 FBX rotation subdivision has no total cap.
-- [ ] E4 Duplicate connections / shared geometry multiply output without a budget.
-- [ ] E5 A NurbsCurve geometry fails the whole FBX import.
-- [ ] E6 First texture used as base colour whatever its slot.
-- [ ] E7 `UpAxis` ignored: Z-up FBX lies down.
-- [ ] E8 Integer `UnitScaleFactor` ignored in ASCII FBX.
-- [ ] E9 Weld smears UV seams.
-- [ ] E10 FBX key flag 24840 is cubic, not linear (24836).
-- [ ] E11 Zero-scale node writes NaN rotation; FBX floats unsanitised.
-- [ ] E12 Geometric rotation order.
-- [ ] E13 FBX materials: per-polygon materials, base64 images, wrong mime.
-- [ ] E14 FBX saved off bind pose is bound to that pose.
-- [ ] E15 `bake_skinned_meshes` breaks children; `inspect` builds every track;
+- [x] E1 `accessor_is`: unbounded sparse count, short stride panics.
+- [x] E2 `world_transforms` recursion overflows the stack on a deep chain.
+- [x] E3 FBX rotation subdivision has no total cap.
+- [x] E4 Duplicate connections / shared geometry multiply output without a budget.
+- [x] E5 A NurbsCurve geometry fails the whole FBX import.
+- [x] E6 First texture used as base colour whatever its slot.
+- [x] E7 `UpAxis` ignored: Z-up FBX lies down.
+- [x] E8 Integer `UnitScaleFactor` ignored in ASCII FBX.
+- [x] E9 Weld smears UV seams.
+- [x] E10 FBX key flag 24840 is cubic, not linear (24836).
+- [x] E11 Zero-scale node writes NaN rotation; FBX floats unsanitised.
+- [x] E12 Geometric rotation order.
+- [x] E13 FBX materials: per-polygon materials, base64 images, wrong mime.
+- [x] E14 FBX saved off bind pose is bound to that pose.
+- [x] E15 `bake_skinned_meshes` breaks children; `inspect` builds every track;
       CUBICSPLINE read as LINEAR.
 
 ## F. Dependencies
-- [ ] F1 `npm audit`: 7 advisories (vite / vitest / tinypool / source-map-js), dev only.
+- [x] F1 `npm audit`: 7 advisories (vite / vitest / tinypool / source-map-js), dev only.
+
+## G. Found while fixing the above
+- [x] G1 Rotation of nodes above a library's root was dropped; turn clips lost their turn.
+- [x] G2 Missing keys took the nearest key instead of blending.
+- [x] G3 Hyena library mapped by structure although its names match.
+- [x] G4 Wrists were fitted to fingertips.
+- [x] G5 Root travel lost on rigs rooted at their hips (Roll_RM: 3.08 body heights -> 0.06).
+- [x] G6 Skinned meshes were placed by their node, not their skin (crow, fish, giraffe,
+      elephant characters lay on their side beside their skeletons).
+- [x] G7 Two geometries on one FBX model shared a skin (fuzzing).
+- [x] G8 `pose_retarget.rs` measured bones without node scale.
+
+## Decided against
+- `inspect` building every track: 10-40 ms on real files, not worth a second path (E15).
+- FBX `DiffuseColor` sRGB -> linear (E13): readers disagree, no reference file to settle it.
+
+## Follow-ups, not done
+- Base64 textures in ASCII FBX (E13): no sample file to test against.
+- FBX export writes only the first of several materials.
+- "Retarget our clips" always offers the human library, also for a quadruped.
+- Playwright in CI: the specs load LFS characters, so every run would spend LFS bandwidth.
+- `live_mcp.rs` needs an open Blender with the add-on running; not run here.
