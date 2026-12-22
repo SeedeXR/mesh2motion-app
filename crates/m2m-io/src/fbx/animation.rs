@@ -516,10 +516,16 @@ fn layer_tracks(
     // Taken off while times are still `f64`: ten hours into a timecode, an `f32`
     // cannot tell a stepped key from the one it follows. Only keys that end up in
     // a track count, or the clip would open on a wait for something not shown.
-    let curves = driven.iter().flat_map(|(_, _, n)| n.axes.iter().flatten());
-    let keys = curves.flat_map(|c| c.times.iter().zip(&c.values));
-    let usable = keys.filter(|(_, value)| value.is_finite());
-    let first = usable.fold(f64::INFINITY, |first, (&time, _)| first.min(time));
+    // A rotation drops a key that is not a number; the others hold through it.
+    let first = driven
+        .iter()
+        .flat_map(|(_, _, node)| {
+            let held = node.channel != Channel::Rotation;
+            let keys = node.axes.iter().flatten();
+            let keys = keys.flat_map(|c| c.times.iter().zip(&c.values));
+            keys.filter(move |(_, value)| held || value.is_finite())
+        })
+        .fold(f64::INFINITY, |first, (&time, _)| first.min(time));
     let origin = if rebase && first.is_finite() {
         first
     } else {

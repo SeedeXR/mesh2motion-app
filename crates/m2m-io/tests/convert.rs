@@ -958,6 +958,16 @@ fn a_part_shrinking_to_nothing_does_not_spin() {
     }
 }
 
+/// glTF forbids negative times, which a held key before the start would get.
+#[test]
+fn a_first_key_that_is_not_a_number_still_starts_the_clip() {
+    for (channel, property) in [("T", "Lcl Translation"), ("R", "Lcl Rotation")] {
+        let nodes = [(channel, property, [("0,1,2", "1e400,5,6"); 3])];
+        let document = clip_on("", "", &nodes);
+        assert_eq!(document.clips[0].channels[0].times[0], 0.0, "{channel}");
+    }
+}
+
 /// A clip opens on the first key that shows, not on one that drives nothing.
 #[test]
 fn a_curve_on_nothing_does_not_delay_the_clip() {
