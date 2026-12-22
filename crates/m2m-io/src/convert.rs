@@ -19,15 +19,11 @@
 //! embedded textures — so an FBX source keeps its shading on export (see
 //! [`weld_by_source`] and [`read_material`]).
 //!
-//! Not carried yet: **animation**. [`crate::fbx::animation`] already reads it and
-//! [`glb::Clip`] already holds it, so it is work rather than a question; it is
-//! left out because the viewport needs geometry before it needs playback, and
-//! shipping half a converter with the gap named beats shipping a whole one
-//! guessed at.
+//! And the clips, so an animated FBX plays its own motion (see [`read_clips`]).
 
 use crate::fbx::dom::Scene;
 use crate::fbx::geometry::{self, GeometricTransform};
-use crate::fbx::{model, skin, FbxError};
+use crate::fbx::{animation, model, skin, FbxError};
 use crate::glb;
 use glam::{DMat4, DQuat, DVec3};
 use std::collections::HashMap;
@@ -238,9 +234,75 @@ pub fn fbx_to_gltf(scene: &Scene) -> Result<glb::Document, FbxError> {
         clips: Vec::new(),
         report: glb::GlbReport::default(),
     };
+    document.clips = read_clips(scene, &models, &index, &document.nodes, to_gltf);
     pose_meshes(&mut document, &binds, to_gltf);
     rebind_from_hierarchy(&mut document);
     Ok(document)
+}
+
+/// The scene's clips, on the converted nodes. A take with no motion is left out.
+///
+/// A root's keys get the turn and scale its rest transform got, or the character
+/// would leap to a hundred times its size when a clip starts.
+// ponytail: pivots are not applied to keys, as in the legacy loader. Bones have
+// none; a mechanical rig animated about a pivot would need its chain evaluated.
+fn read_clips(
+    scene: &Scene,
+    models: &model::ModelTree,
+    index: &HashMap<i64, usize>,
+    nodes: &[glb::Node],
+    to_gltf: DMat4,
+) -> Vec<glb::Clip> {
+    let (scale, turn, _) = to_gltf.to_scale_rotation_translation();
+    let (clips, _) = animation::parse_all(scene, models);
+    clips
+        .into_iter()
+        .map(|clip| glb::Clip {
+            name: clip.name,
+            duration: clip.duration as f32,
+            channels: clip
+                .tracks
+                .into_iter()
+                .filter_map(|track| {
+                    let node = *index.get(&track.model)?;
+                    // A skinned mesh goes where its joints do, not its node.
+                    if nodes[node].skin.is_some() {
+                        return None;
+                    }
+                    let mut values = track.values;
+                    let root = nodes[node].parent.is_none();
+                    let path = match track.kind {
+                        animation::TrackKind::Position => glb::Path::Translation,
+                        animation::TrackKind::Quaternion => glb::Path::Rotation,
+                        animation::TrackKind::Scale => glb::Path::Scale,
+                    };
+                    if root {
+                        for key in values.chunks_exact_mut(track.kind.stride()) {
+                            match path {
+                                glb::Path::Rotation => {
+                                    let q = turn.as_quat() * glam::Quat::from_slice(key);
+                                    key.copy_from_slice(&q.to_array());
+                                }
+                                glb::Path::Translation => {
+                                    let at =
+                                        to_gltf.as_mat4() * glam::Vec3::from_slice(key).extend(1.0);
+                                    key.copy_from_slice(&at.truncate().to_array());
+                                }
+                                _ => key.iter_mut().for_each(|v| *v *= scale.x as f32),
+                            }
+                        }
+                    }
+                    Some(glb::Channel {
+                        node,
+                        path,
+                        times: track.times,
+                        values,
+                    })
+                })
+                .collect(),
+        })
+        .filter(|clip: &glb::Clip| !clip.channels.is_empty())
+        .collect()
 }
 
 /// Where a skin's bones and mesh stood when it was bound, in file space.

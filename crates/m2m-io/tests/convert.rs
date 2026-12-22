@@ -719,6 +719,35 @@ fn two_geometries_on_one_model_do_not_share_a_skin() {
     }
 }
 
+/// The Mixamo character plays its own clip: hips at hip height, in metres, and
+/// every key a whole one.
+#[test]
+fn an_fbx_carries_its_own_clips() {
+    let document = document();
+    let offered = m2m_io::import::inspect(RIG).expect("inspects").clips;
+    let carried: Vec<_> = document.clips.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(offered, carried, "what the app offers is what it can play");
+    assert_eq!(carried, ["mixamo.com"]);
+
+    let clip = &document.clips[0];
+    let hips = document
+        .nodes
+        .iter()
+        .position(|n| n.name.ends_with(":Hips"));
+    let hips = clip
+        .channels
+        .iter()
+        .find(|c| Some(c.node) == hips && c.path == glb::Path::Translation)
+        .expect("the hips move");
+    for key in hips.values.chunks_exact(3) {
+        assert!((0.3..1.3).contains(&key[1]), "hips at {key:?}");
+    }
+    assert!(clip.duration > 0.1);
+    let written = glb::write(&document).expect("writes");
+    let back = glb::read(&written).expect("reads back");
+    assert_eq!(back.clips[0].channels.len(), clip.channels.len());
+}
+
 /// Four shipped characters carry a leftover quarter turn on their mesh node.
 #[test]
 fn a_skin_places_its_mesh_whatever_the_node_says() {

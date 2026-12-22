@@ -91,6 +91,11 @@ Baseline before any change: fmt, clippy, `cargo test --workspace`, tsc, vitest, 
 - [x] H5 Root travel was cut off at the last pelvis key.
 - [x] H6 Reference videos without a header duration (browser recordings) were refused.
 - [x] H7 A material used in two slots shifted every later slot.
+- [x] H8 A slow model drew its bones over the fitted rig; posed FBX lost its node's scale;
+      reference and rendered frames were taken at different moments.
+- [x] H9 "Animate its own clips" was offered for FBX, whose clips were never converted.
+- [x] H10 CI: GitHub retired `macos-14`, so Rust test, lint and bundle had been cancelled
+      on every run, nightly ones included. Now `macos-latest`.
 - Not a bug: an attribute with neither view nor sparse data; `gltf` rejects the file.
 
 ## Decided against

@@ -29,7 +29,8 @@ fn a_rigged_fbx_arrives_rigged() {
         import.skinned_meshes, 2,
         "both meshes are bound to the skin"
     );
-    assert_eq!(import.clips, ["mixamo.com", "Take 001"]);
+    // The file also names an empty "Take 001", which there is nothing to play of.
+    assert_eq!(import.clips, ["mixamo.com"]);
     // Bones come back parents-first, which is the order a rebuild needs.
     assert_eq!(import.bones[0], "mixamorig:Hips");
     assert_eq!(import.bones[1], "mixamorig:Spine");

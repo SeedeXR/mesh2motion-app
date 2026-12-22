@@ -174,7 +174,12 @@ fn from_fbx(scene: &Scene) -> Import {
             .count(),
         bones,
         skinned_meshes: skins.len(),
-        clips: clips.into_iter().map(|c| c.name).collect(),
+        // An empty take is a name with nothing to play.
+        clips: clips
+            .into_iter()
+            .filter(|c| !c.tracks.is_empty())
+            .map(|c| c.name)
+            .collect(),
         over_influence_limit: skins.iter().map(over_weighted_vertices).sum(),
     }
 }
