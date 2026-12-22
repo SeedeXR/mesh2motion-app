@@ -86,7 +86,11 @@ fn bone_positions_at(
 
     let mut world = vec![Mat4::IDENTITY; document.nodes.len()];
     for node in 0..document.nodes.len() {
-        let local = Mat4::from_rotation_translation(rotation[node].normalize(), translation[node]);
+        let local = Mat4::from_scale_rotation_translation(
+            Vec3::from(document.nodes[node].transform.scale),
+            rotation[node].normalize(),
+            translation[node],
+        );
         world[node] = match document.nodes[node].parent {
             Some(parent) => world[parent] * local,
             None => local,
@@ -128,10 +132,18 @@ fn assert_animates_cleanly_within(bytes: &[u8], clip_name: &str, label: &str, li
         "{label}: the clip drives no rotations"
     );
 
+    // The skeleton only: a source file's camera may stand anywhere.
+    let joints: Vec<usize> = document
+        .skins
+        .iter()
+        .flat_map(|s| s.joints.clone())
+        .collect();
     let samples = 16;
     for step in 0..=samples {
         let t = clip.duration * step as f32 / samples as f32;
-        for (bone, position) in bone_positions_at(&document, clip, t).iter().enumerate() {
+        let positions = bone_positions_at(&document, clip, t);
+        for &bone in &joints {
+            let position = positions[bone];
             assert!(
                 position.is_finite() && position.abs().max_element() < limit,
                 "{label}: bone {bone} reached {position:?} at t={t:.2}s"
@@ -236,7 +248,7 @@ fn a_clip_retargets_cleanly_onto_the_crow() {
     let lib = "assets/animations/crow-animations.glb";
     let clip = first_clip(lib);
     let glb = animated_export("crow", "assets/models/model-crow.glb", lib, &clip);
-    assert_animates_cleanly_within(&glb, &clip, "crow", 12.0);
+    assert_animates_cleanly_within(&glb, &clip, "crow", 2.0);
 }
 
 #[test]

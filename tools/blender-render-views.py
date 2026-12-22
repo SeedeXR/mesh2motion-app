@@ -200,14 +200,15 @@ def main() -> int:
     track.up_axis = "UP_Y"
     scene.camera = camera
 
+    # Blender is Z-up, and a glTF's front faces -Y once imported.
     distance = radius * 3.2
     elevation = math.radians(15)
     for i in range(num_views):
         azimuth = 2.0 * math.pi * i / num_views
         camera.location = center + Vector((
-            distance * math.cos(azimuth) * math.cos(elevation),
-            distance * math.sin(elevation),
             distance * math.sin(azimuth) * math.cos(elevation),
+            -distance * math.cos(azimuth) * math.cos(elevation),
+            distance * math.sin(elevation),
         ))
         path = os.path.join(out_dir, f"view_{i}.png")
         scene.render.filepath = path

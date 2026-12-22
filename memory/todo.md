@@ -11,6 +11,8 @@
 
 ---
 
+- [x] **2026-12-22** Whole-codebase review: see `memory/todo-codebase-review.md`
+
 ## P0 — Foundation
 
 - [x] **P0-1** Ground: read legacy codebase, verify toolchain, research SOTA *(2026-08-29)*

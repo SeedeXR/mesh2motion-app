@@ -212,8 +212,7 @@ fn binding_produces_valid_weights_matching_the_source_influences() {
         }
 
         let mut compared = 0usize;
-        for corner in 0..mesh.vertex_count() {
-            let source = mesh.vertex_source[corner];
+        for (corner, &source) in mesh.vertex_source.iter().enumerate() {
             let mut want: Vec<(u16, f64)> = expected.get(&source).cloned().unwrap_or_default();
             let total: f64 = want.iter().map(|(_, w)| w).sum();
             for e in want.iter_mut() {
@@ -313,6 +312,7 @@ fn influence_limit_is_enforced_when_a_vertex_is_over_weighted() {
         uvs: None,
         vertex_source: vec![0],
         source_vertex_count: 1,
+        triangle_materials: Vec::new(),
         report: Default::default(),
     };
 
@@ -373,6 +373,7 @@ fn a_weight_too_small_to_survive_f32_is_treated_as_no_weight() {
         uvs: None,
         vertex_source: vec![0, 1],
         source_vertex_count: 2,
+        triangle_materials: Vec::new(),
         report: Default::default(),
     };
 
@@ -430,6 +431,7 @@ fn a_weight_too_small_is_not_stored_as_an_influence() {
         uvs: None,
         vertex_source: vec![0],
         source_vertex_count: 1,
+        triangle_materials: Vec::new(),
         report: Default::default(),
     };
 
@@ -488,6 +490,7 @@ fn influences_whose_total_overflows_fall_back_instead_of_zeroing() {
         uvs: None,
         vertex_source: vec![0],
         source_vertex_count: 1,
+        triangle_materials: Vec::new(),
         report: Default::default(),
     };
 

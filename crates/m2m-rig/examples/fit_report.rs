@@ -86,10 +86,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("mesh   min {:?}  max {:?}", landmarks.min, landmarks.max);
     println!(
-        "mesh   ground {:.4}  symmetry_x {:.4}  symmetry_error {:.5}",
-        landmarks.ground,
-        landmarks.symmetry_x,
-        landmarks.symmetry_error(&mesh)
+        "mesh   ground {:.4}  symmetry_x {:.4}",
+        landmarks.ground, landmarks.symmetry_x
     );
     println!("rest   min {rmin:?}  max {rmax:?}");
     println!(

@@ -289,7 +289,7 @@ fn geodesic_disagrees_with_euclidean_where_it_matters() {
     let mut compared = 0usize;
     let mut worst_ratio = 0.0f32;
 
-    for v in 0..mesh.vertex_count() {
+    for (v, &p) in mesh.positions.iter().enumerate() {
         // Skip vertices no bone reached. Their row is all infinite, so `min_by`
         // returns the last bone rather than failing, which would count as a
         // disagreement and inflate the headline number with vertices where
@@ -298,7 +298,6 @@ fn geodesic_disagrees_with_euclidean_where_it_matters() {
             continue;
         }
         compared += 1;
-        let p = mesh.positions[v];
         let euclid = (0..bones.len())
             .min_by(|&a, &b| {
                 point_to_segment(p, bones[a].head, bones[a].tail)

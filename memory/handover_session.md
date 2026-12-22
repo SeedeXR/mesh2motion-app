@@ -4248,3 +4248,17 @@ still [ ]→now [~] (R-5, P2-10b, P3-13) are blocked on external inputs a person
 provide: licensed 3D assets, and Maya software. P3-13 (new templates) is ready to
 execute the moment R-5's assets land — the template machinery is role-agnostic and
 proven. Nothing doable autonomously remains.
+
+## Session 2026-12-22 — whole-codebase review (branch `fix/codebase-review`)
+
+Full list, evidence and leftovers: `memory/todo-codebase-review.md`. Things a later
+session would trip over:
+- The library's clips are transferred as world-space motion relative to rest, and the
+  test bar is "matches library playback" for all 19 templates.
+- A skinned mesh is placed by `Document::mesh_transforms`, never by its node.
+- FBX curve flag is 24836 (linear). Checked in Maya 2027: 24840 reads as `auto` and
+  strays up to 6 degrees between keys.
+- FBX import now splits vertices at UV seams, so vertex counts exceed Blender's.
+- Run the ignored DCC tests by hand (`cargo test -p m2m-bridge -p mesh2motion --release
+  -- --ignored`); CI never does, and the crow one had been failing unnoticed.
+- Timing tests in `m2m-core/tests/budget.rs` fail if other suites run beside them.

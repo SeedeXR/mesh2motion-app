@@ -26,8 +26,6 @@ use std::collections::HashMap;
 
 use glam::Vec3;
 
-use crate::template::{ChainKind, Template};
-
 /// A skeleton to match: each bone's name, parent and rest position.
 ///
 /// Names are carried so a caller can report a mapping, never to decide one.
@@ -291,88 +289,6 @@ pub fn map_bones(reference: &Skeleton, incoming: &Skeleton) -> HashMap<usize, us
     mapping
 }
 
-/// One template chain matched to one incoming chain.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Match {
-    /// The template chain's name.
-    pub template_chain: String,
-    /// What the template says that chain is.
-    pub kind: ChainKind,
-    /// Indices into the incoming skeleton, in chain order.
-    pub bones: Vec<usize>,
-    /// How unlike the template's chain the match is. Lower is better.
-    pub cost: f32,
-}
-
-/// Matches a template's chains onto an incoming skeleton, using structure only.
-///
-/// `reference` is the template's own skeleton — the rig the template describes —
-/// which supplies the shape each template chain is expected to have.
-///
-/// Greedy: every template chain is paired with its best remaining candidate,
-/// best pairs first. An incoming chain is used at most once, so two template
-/// chains cannot both claim the same bones.
-pub fn match_chains(template: &Template, reference: &Skeleton, incoming: &Skeleton) -> Vec<Match> {
-    // The shape of each template chain, taken from the rig it describes.
-    let by_name: HashMap<&str, usize> = reference
-        .names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.as_str(), index))
-        .collect();
-
-    let mut wanted: Vec<(&str, ChainKind, Signature)> = Vec::new();
-    for chain in &template.chains {
-        let indices: Vec<usize> = chain
-            .bones
-            .iter()
-            .filter_map(|bone| by_name.get(bone.as_str()).copied())
-            .collect();
-        if indices.len() != chain.bones.len() {
-            continue; // the template names a bone the reference does not have
-        }
-        if let Some(signature) = signature_of(reference, &indices) {
-            wanted.push((chain.name.as_str(), chain.kind, signature));
-        }
-    }
-
-    let candidates: Vec<Vec<usize>> = incoming.chains();
-    let signatures: Vec<Option<Signature>> = candidates
-        .iter()
-        .map(|chain| signature_of(incoming, chain))
-        .collect();
-
-    // Every pairing, cheapest first.
-    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
-    for (w, (_, _, want)) in wanted.iter().enumerate() {
-        for (c, candidate) in signatures.iter().enumerate() {
-            if let Some(candidate) = candidate {
-                pairs.push((want.distance(candidate), w, c));
-            }
-        }
-    }
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let mut taken_template = vec![false; wanted.len()];
-    let mut taken_candidate = vec![false; candidates.len()];
-    let mut matches = Vec::new();
-    for (cost, w, c) in pairs {
-        if taken_template[w] || taken_candidate[c] {
-            continue;
-        }
-        taken_template[w] = true;
-        taken_candidate[c] = true;
-        matches.push(Match {
-            template_chain: wanted[w].0.to_owned(),
-            kind: wanted[w].1,
-            bones: candidates[c].clone(),
-            cost,
-        });
-    }
-    matches.sort_by(|a, b| a.template_chain.cmp(&b.template_chain));
-    matches
-}
-
 /// A rig whose bone names are known, so it can be mapped exactly.
 ///
 /// Structural matching is the fallback for rigs whose names mean nothing. When
@@ -420,6 +336,20 @@ pub fn normalised_bone_name(name: &str) -> String {
         .filter(char::is_ascii_alphanumeric)
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// Whether one of our bone names is a finger's.
+pub fn is_digit_bone(name: &str) -> bool {
+    const DIGITS: [&str; 5] = ["thumb", "index", "middle", "ring", "pinky"];
+    DIGITS.iter().any(|digit| name.starts_with(digit))
+}
+
+/// The names a table entry may know a bone by: the whole of it, and what follows
+/// its namespace. Exporters number and nest namespaces freely (`mixamorig1:Hips`,
+/// `Char:mixamorig:Hips`, `Armature|Hips`), so they identify nothing.
+fn known_as(name: &str) -> [String; 2] {
+    let bare = name.rsplit([':', '|']).next().unwrap_or(name);
+    [normalised_bone_name(name), normalised_bone_name(bare)]
 }
 
 impl KnownRig {
@@ -471,35 +401,46 @@ impl KnownRig {
 
     /// How many of this table's target bones the skeleton actually has, as a
     /// fraction of the table.
+    ///
+    /// A rig with no fingers at all is measured on the rest of the table: it is
+    /// still that rig, and fingers are most of the bones.
     pub fn coverage(&self, skeleton: &Skeleton) -> f32 {
-        if self.bones.is_empty() {
-            return 0.0;
+        let present: std::collections::HashSet<String> =
+            skeleton.names.iter().flat_map(|n| known_as(n)).collect();
+        let (mut body, mut digits) = ((0, 0), (0, 0));
+        for (ours, full, stripped) in self.targets() {
+            let (found, total) = if is_digit_bone(ours) {
+                &mut digits
+            } else {
+                &mut body
+            };
+            *total += 1;
+            if present.contains(&full) || stripped.is_some_and(|s| present.contains(&s)) {
+                *found += 1;
+            }
         }
-        let present: std::collections::HashSet<String> = skeleton
-            .names
-            .iter()
-            .map(|n| normalised_bone_name(n))
-            .collect();
-        let found = self
-            .targets()
-            .iter()
-            .filter(|(_, full, stripped)| {
-                present.contains(full) || stripped.as_ref().is_some_and(|s| present.contains(s))
-            })
-            .count();
-        found as f32 / self.bones.len() as f32
+        let has_fingers = skeleton.names.iter().any(|name| {
+            let name = normalised_bone_name(name);
+            ["finger", "thumb", "index", "pinky"]
+                .iter()
+                .any(|word| name.contains(word))
+        });
+        if !has_fingers {
+            digits.1 = 0;
+        }
+        (body.0 + digits.0) as f32 / (body.1 + digits.1).max(1) as f32
     }
 
     /// Maps reference bones to incoming bones through this table.
     ///
     /// Only bones both skeletons actually have appear in the result.
     pub fn map_bones(&self, reference: &Skeleton, incoming: &Skeleton) -> HashMap<usize, usize> {
-        let theirs: HashMap<String, usize> = incoming
-            .names
-            .iter()
-            .enumerate()
-            .map(|(index, name)| (normalised_bone_name(name), index))
-            .collect();
+        let mut theirs: HashMap<String, usize> = HashMap::new();
+        for (index, name) in incoming.names.iter().enumerate() {
+            for name in known_as(name) {
+                theirs.entry(name).or_insert(index);
+            }
+        }
         let targets: HashMap<&str, (String, Option<String>)> = self
             .targets()
             .into_iter()

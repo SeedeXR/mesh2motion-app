@@ -24,7 +24,7 @@ import {
   Color,
   DirectionalLight,
   DoubleSide,
-  type Material,
+  Group,
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
@@ -60,6 +60,7 @@ import {
   parseAnimated,
   parseModel,
   presetCameraPosition,
+  release,
   skeletonOctahedra,
   withJointMoved,
   type ModelContents,
@@ -117,6 +118,11 @@ function installBlenderNavigation(
     },
     true
   )
+}
+
+/** Whether a key event belongs to a control that uses the key itself. */
+export function isFormField(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)
 }
 
 /** A ground grid that reads as infinite, the way Blender's does. */
@@ -226,13 +232,12 @@ export interface Viewport {
    * Plays a clip from an animated `.glb`, replacing whatever was shown.
    *
    * Returns the clip's duration in seconds, or `null` when the file carries no
-   * clip by that name. Rendering runs a frame loop only while a clip is
+   * clip by that name or a newer load or `stop` overtook this one. Rendering runs a frame loop only while a clip is
    * playing (see `dispose`/`stop`), so an idle viewport still costs nothing.
    */
   playAnimated(data: ArrayBuffer, clipName: string): Promise<number | null>
   /** Pauses or resumes the running clip without tearing it down. */
   setPaused(paused: boolean): void
-  /** Plays the clip forward (`1`) or in reverse (`-1`). */
   /** Sets the signed playback rate: sign = direction, magnitude = speed. */
   setPlaybackRate(rate: number): void
   /** Jumps the clip to `seconds` and shows that pose. */
@@ -379,6 +384,18 @@ export function createViewport(): Viewport {
   scene.add(grid.mesh)
 
   let model: Object3D | null = null
+  // Everything the Rust side positions (fitted bones, joint handles, markers)
+  // lives in the mesh's OWN coordinates, but the displayed model is lifted onto
+  // the grid and can be moved by the model gizmo. This group carries the model's
+  // transform, so its children line up with the mesh while keeping the raw
+  // coordinates the solver reads.
+  const rigSpace = new Group()
+  scene.add(rigSpace)
+  // Bumped by every load and stop; a parse that finishes after a newer one
+  // started must not put its stale result on screen.
+  let request = 0
+  /** Model loads apart: stopping a clip must not discard the model behind it. */
+  let modelRequest = 0
   // The imported model's own rig, drawn as octahedral bones (like Blender and
   // like the fitted skeleton) rather than three's thin SkeletonHelper lines. A
   // child of the model, so it follows the orient gizmo without any extra work.
@@ -388,8 +405,7 @@ export function createViewport(): Viewport {
   // (Mixamo shows just the moving mesh); it's honoured across play/stop so bones
   // don't pop back when a clip ends.
   let skeletonVisible = true
-  // The octahedral bones' material: solid, flat-shaded so each facet catches the
-  // light and the bone reads as 3D, drawn over the mesh (depthTest off) so a
+  // The octahedral bones' material: drawn over the mesh (depthTest off) so a
   // buried bone stays visible. DoubleSide sidesteps any face-winding surprise.
   const boneMaterial = new MeshBasicMaterial({
     // Mixamo-style skeleton: a per-vertex blue→violet hierarchy-depth gradient
@@ -496,6 +512,18 @@ export function createViewport(): Viewport {
   })
 
 
+  /** Carries the model's placement to everything drawn in register with it. */
+  function syncPlacement(): void {
+    if (model === null) return
+    for (const follower of [rigSpace, animated, overlay]) {
+      if (follower === null) continue
+      follower.position.copy(model.position)
+      follower.quaternion.copy(model.quaternion)
+      follower.scale.copy(model.scale)
+      follower.updateMatrixWorld(true)
+    }
+  }
+
   /** A grabbable handle size: ~1.5% of the skeleton's diagonal, so it works at
    * any creature scale rather than being a speck on a whale or a boulder on a
    * bird. */
@@ -518,8 +546,8 @@ export function createViewport(): Viewport {
     return handleRadius(positions) * 0.7
   }
 
-  /** Fills `geometry` with octahedral bones for the given joints, with normals
-   * for the flat shading. Shared by the initial draw and every edit refresh. */
+  /** Fills `geometry` with octahedral bones for the given joints. Shared by the
+   * initial draw, every edit refresh and every frame of the animated skeleton. */
   function fillBoneGeometry(
     geometry: BufferGeometry,
     positions: readonly (readonly [number, number, number])[],
@@ -530,10 +558,11 @@ export function createViewport(): Viewport {
       parents,
       boneWidth(positions)
     )
+    // Frees the GPU buffers of the attributes about to be replaced.
+    geometry.dispose()
     geometry.setIndex(new BufferAttribute(indices, 1))
     geometry.setAttribute('position', new BufferAttribute(verts, 3))
     geometry.setAttribute('color', new BufferAttribute(colors, 3))
-    geometry.computeVertexNormals()
     geometry.computeBoundingSphere()
   }
 
@@ -709,7 +738,7 @@ export function createViewport(): Viewport {
    * placement; Shift makes the step five times finer. The move is batched — one
    * undo step per burst — and committed on key-up. */
   function onEditKeyDown(event: KeyboardEvent): void {
-    if (selectedHandle === null) return
+    if (selectedHandle === null || isFormField(event.target)) return
     const axes: Readonly<Record<string, readonly [number, number]>> = {
       ArrowLeft: [-1, 0],
       ArrowRight: [1, 0],
@@ -725,7 +754,9 @@ export function createViewport(): Viewport {
     const right = new Vector3().setFromMatrixColumn(camera.matrixWorld, 0)
     const up = new Vector3().setFromMatrixColumn(camera.matrixWorld, 1)
     const delta = right.multiplyScalar(axis[0] * step).add(up.multiplyScalar(axis[1] * step))
-    selectedHandle.position.add(delta)
+    selectedHandle.position.copy(
+      rigSpace.worldToLocal(selectedHandle.getWorldPosition(new Vector3()).add(delta))
+    )
     const index = selectedHandle.userData.jointIndex as number
     editPositions = withJointMoved(editPositions, index, [
       selectedHandle.position.x,
@@ -755,7 +786,7 @@ export function createViewport(): Viewport {
       gizmo.dispose()
       gizmo = null
     }
-    for (const handle of jointHandles) scene.remove(handle)
+    for (const handle of jointHandles) rigSpace.remove(handle)
     jointHandles = []
     handleGeometry?.dispose()
     handleGeometry = null
@@ -804,7 +835,7 @@ export function createViewport(): Viewport {
       handle.renderOrder = 2
       handle.userData.jointIndex = index
       jointHandles.push(handle)
-      scene.add(handle)
+      rigSpace.add(handle)
     })
 
     gizmo = new TransformControls(camera, renderer.domElement)
@@ -815,9 +846,8 @@ export function createViewport(): Viewport {
       controls.enabled = !dragging
       // Show the precision-preview loupe over the joint while it's dragged, so a
       // fine placement is as easy as placing a marker; hide it when the drag ends.
-      const at = gizmo?.object?.position
-      if (dragging && at !== undefined) setLoupeTarget([at.x, at.y, at.z])
-      else setLoupeTarget(null)
+      const at = gizmo?.object
+      setLoupeTarget(dragging && at !== undefined ? at.getWorldPosition(new Vector3()) : null)
       // Notify once, when the drag ends — one edited placement per drag, so undo
       // steps over whole moves rather than every pixel of one.
       if (!dragging) onJointEdit?.(editPositions)
@@ -831,7 +861,7 @@ export function createViewport(): Viewport {
         object.position.y,
         object.position.z
       ])
-      setLoupeTarget([object.position.x, object.position.y, object.position.z])
+      setLoupeTarget(object.getWorldPosition(new Vector3()))
       refreshFittedGeometry()
     })
     scene.add(gizmo.getHelper())
@@ -873,22 +903,18 @@ export function createViewport(): Viewport {
   function setView(preset: ViewPreset): void {
     const distance = camera.position.distanceTo(controls.target)
     camera.position.copy(presetCameraPosition(preset, controls.target, distance))
-    // A top/bottom view looks straight down the up-axis, where azimuth is
-    // undefined; roll `up` onto Z for those so the framing has a defined roll,
-    // and keep the world up (+Y) for the side views.
-    let upZ = 0
-    if (preset === 'top') upZ = -1
-    else if (preset === 'bottom') upZ = 1
-    camera.up.set(0, upZ === 0 ? 1 : 0, upZ)
-    camera.lookAt(controls.target)
+    // `up` stays +Y even for top/bottom: OrbitControls keeps the camera a hair
+    // off the pole, which defines the roll. Rolling `up` onto Z instead tumbled
+    // the view on the next orbit drag, since nothing rolled it back.
     controls.update()
   }
 
   function zoom(factor: number): void {
     // Move the camera along its line to the target; clamp so a runaway click
-    // can't cross the target or fly past the far plane.
+    // can't cross the target or fly past the far plane. The clip planes follow
+    // the subject's size, so a centimetre-scale model gets room too.
     const toCamera = camera.position.clone().sub(controls.target)
-    const distance = Math.min(Math.max(toCamera.length() * factor, 0.01), 1000)
+    const distance = Math.min(Math.max(toCamera.length() * factor, camera.near * 2), camera.far / 2)
     camera.position.copy(controls.target).add(toCamera.setLength(distance))
     controls.update()
   }
@@ -908,6 +934,7 @@ export function createViewport(): Viewport {
       modelGizmo.addEventListener('dragging-changed', (event) => {
         controls.enabled = !(event as unknown as { value: boolean }).value
       })
+      modelGizmo.addEventListener('objectChange', syncPlacement)
       scene.add(modelGizmo.getHelper())
     }
     modelGizmo.setMode(mode)
@@ -921,8 +948,6 @@ export function createViewport(): Viewport {
     const spherical = new Spherical().setFromVector3(offset)
     spherical.theta -= dx * 0.005
     spherical.phi = Math.max(0.001, Math.min(Math.PI - 0.001, spherical.phi - dy * 0.005))
-    // Turntable orbit keeps the world up, like Blender's default.
-    camera.up.set(0, 1, 0)
     camera.position.copy(controls.target).add(offset.setFromSpherical(spherical))
     controls.update()
   }
@@ -956,7 +981,8 @@ export function createViewport(): Viewport {
     // A pinch arrives as a wheel with ctrlKey (the browser's convention); Blender
     // also zooms on Ctrl+two-finger, which on a Mac is Ctrl or ⌘. All zoom.
     if (e.ctrlKey || e.metaKey) {
-      zoom(1 + e.deltaY * 0.01)
+      // Exponential: a mouse wheel's ±120 step would drive a linear factor negative.
+      zoom(Math.exp(e.deltaY * 0.01))
       return
     }
     const legacy = e as unknown as { wheelDeltaY?: number }
@@ -989,8 +1015,7 @@ export function createViewport(): Viewport {
     Numpad2: [0, -STEP]
   }
   function onNumpadView(event: KeyboardEvent): void {
-    const target = event.target
-    if (target instanceof HTMLElement && /^(INPUT|TEXTAREA)$/.test(target.tagName)) return
+    if (isFormField(event.target)) return
     const pair = NUMPAD_VIEWS[event.code]
     const orbit = NUMPAD_ORBITS[event.code]
     if (pair !== undefined) {
@@ -1005,20 +1030,6 @@ export function createViewport(): Viewport {
     }
   }
   window.addEventListener('keydown', onNumpadView)
-
-  /** A material slot holds either one material or an array of them. */
-  function disposeMaterial(material: Material | Material[]): void {
-    for (const one of Array.isArray(material) ? material : [material]) one.dispose()
-  }
-
-  /** Frees the GPU buffers an object tree holds. */
-  function release(root: Object3D): void {
-    root.traverse((object) => {
-      if (!(object instanceof Mesh)) return
-      object.geometry.dispose()
-      disposeMaterial(object.material)
-    })
-  }
 
   // --- Marker placement (Fit step, marker-rig flow) ------------------------
   // A person drops chin/wrist/elbow/knee/groin markers on the model; each click
@@ -1066,15 +1077,20 @@ export function createViewport(): Viewport {
     return texture
   }
 
-  /** The surface point under the pointer on the model, or null off the mesh. */
-  function markerSurfacePoint(event: PointerEvent): [number, number, number] | null {
+  /** A world point in the mesh's own coordinates, which is what the solver reads. */
+  function toMeshSpace(point: Vector3): [number, number, number] {
+    return rigSpace.worldToLocal(point.clone()).toArray()
+  }
+
+  /** The world-space surface point under the pointer, or null off the mesh. */
+  function markerSurfacePoint(event: PointerEvent): Vector3 | null {
     if (model === null) return null
     const rect = renderer.domElement.getBoundingClientRect()
     pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
     pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
     raycaster.setFromCamera(pointer, camera)
     const hit = raycaster.intersectObject(model, true)[0]
-    return hit === undefined ? null : [hit.point.x, hit.point.y, hit.point.z]
+    return hit?.point ?? null
   }
 
   /** The slot id of the marker under the pointer, or null. */
@@ -1102,12 +1118,12 @@ export function createViewport(): Viewport {
   }
 
   /** Points the loupe at a surface point (or hides it when off the mesh). */
-  function setLoupeTarget(point: [number, number, number] | null): void {
+  function setLoupeTarget(point: Vector3 | null): void {
     if (!loupeActive) return
     if (point === null) {
       loupeShown = false
     } else {
-      loupeTarget.set(point[0], point[1], point[2])
+      loupeTarget.copy(point)
       loupeShown = true
     }
     if (loupeEl !== null) loupeEl.hidden = !loupeShown
@@ -1138,18 +1154,20 @@ export function createViewport(): Viewport {
   }
 
   function onMarkerPointerDown(event: PointerEvent): void {
-    if (markerHandlers === null || event.button !== 0) return
+    // Alt+left orbits, and a press on the model gizmo drags it; neither places.
+    if (markerHandlers === null || event.button !== 0 || event.altKey) return
+    if (modelGizmo !== null && modelGizmo.axis !== null) return
     // Grab an existing marker to move it; otherwise drop the active one.
     const grabbed = markerUnderPointer(event)
     if (grabbed !== null) {
       draggingMarker = grabbed
       controls.enabled = false
       const point = markerSurfacePoint(event)
-      if (point !== null) markerHandlers.onMove(grabbed, point)
+      if (point !== null) markerHandlers.onMove(grabbed, toMeshSpace(point))
       return
     }
     const point = markerSurfacePoint(event)
-    if (point !== null) markerHandlers.onPlace(point)
+    if (point !== null) markerHandlers.onPlace(toMeshSpace(point))
   }
 
   function onMarkerPointerMove(event: PointerEvent): void {
@@ -1157,7 +1175,7 @@ export function createViewport(): Viewport {
     const point = markerSurfacePoint(event)
     setLoupeTarget(point)
     if (draggingMarker !== null) {
-      if (point !== null) markerHandlers.onMove(draggingMarker, point)
+      if (point !== null) markerHandlers.onMove(draggingMarker, toMeshSpace(point))
       return
     }
     // A grab cursor over a marker, so it reads as draggable.
@@ -1179,8 +1197,7 @@ export function createViewport(): Viewport {
     canvas: renderer.domElement,
 
     async show(data: ArrayBuffer): Promise<ModelContents> {
-      const contents = await parseModel(data)
-
+      // Before parsing, not after: what the user starts meanwhile is theirs to keep.
       // A new model replaces EVERYTHING the previous one left in the scene.
       // stop() tears down any clip/overlay mesh — playAnimated adds a separate
       // `animated` mesh and hides the imported one, so without this the old
@@ -1197,13 +1214,26 @@ export function createViewport(): Viewport {
         release(model)
         // importedSkeleton was a child of model, so release() disposed it.
         importedSkeleton = null
+        model = null
+      }
+
+      const mine = ++modelRequest
+      const contents = await parseModel(data)
+      if (mine !== modelRequest) {
+        release(contents.root)
+        return contents
       }
 
       model = contents.root
+      model.visible = animated === null && overlay === null
       scene.add(model)
       if (contents.bones > 0) {
         importedSkeleton = importedBoneMesh(model)
-        if (importedSkeleton !== null) model.add(importedSkeleton)
+        if (importedSkeleton !== null) {
+          // A slow load can finish after the rig or the markers took its place.
+          importedSkeleton.visible = fittedSkeleton === null && markerHandlers === null
+          model.add(importedSkeleton)
+        }
       }
 
       // Size the drawing buffer to the canvas now, rather than waiting for the
@@ -1221,6 +1251,7 @@ export function createViewport(): Viewport {
         model.position.y += groundY
         bounds = bounds.clone().translate(new Vector3(0, groundY, 0))
       }
+      syncPlacement()
       // The grid's cell size follows the subject: metre cells under a 30 m
       // creature read as a postage stamp, and under a 20 cm one as a runway.
       const span = Math.max(bounds.getSize(new Vector3()).length(), 0.1)
@@ -1231,9 +1262,13 @@ export function createViewport(): Viewport {
     },
 
     async playAnimated(data, clipName): Promise<number | null> {
+      const mine = ++request
       const contents = await parseAnimated(data)
       const clip = findClip(contents.clips, clipName)
-      if (clip === undefined) return null
+      if (clip === undefined || mine !== request) {
+        release(contents.root)
+        return null
+      }
 
       // Observability: a clip whose tracks drive NONE of the skin's bones plays
       // its frames without deforming the mesh ("frames advance but nothing moves")
@@ -1256,20 +1291,12 @@ export function createViewport(): Viewport {
       // Replace any previous playback subject.
       this.stop()
       clearFittedEditing()
-      if (animated !== null) {
-        scene.remove(animated)
-        release(animated)
-      }
       animated = contents.root
       // The imported mesh and the animated one occupy the same space; show one
       // at a time so they do not z-fight. Carry any model reorientation across
       // so the preview stands the same way the posed mesh does.
-      if (model !== null) {
-        animated.position.copy(model.position)
-        animated.quaternion.copy(model.quaternion)
-        animated.scale.copy(model.scale)
-        model.visible = false
-      }
+      syncPlacement()
+      if (model !== null) model.visible = false
       // Hide the fitted skeleton while a clip plays: its octahedral bones sit at
       // the rest pose and would otherwise hang in the air over the moving mesh.
       if (fittedSkeleton !== null) fittedSkeleton.visible = false
@@ -1287,12 +1314,14 @@ export function createViewport(): Viewport {
     },
 
     async showOverlay(data): Promise<void> {
+      const mine = ++request
       const contents = await parseModel(data)
-      clearFittedEditing()
-      if (overlay !== null) {
-        scene.remove(overlay)
-        release(overlay)
+      if (mine !== request) {
+        release(contents.root)
+        return
       }
+      this.stop()
+      clearFittedEditing()
       overlay = contents.root
       // A material that actually shows the baked vertex colours, lit flat so
       // the hues read true rather than shaded. Unlit keeps the flag colour a
@@ -1302,15 +1331,12 @@ export function createViewport(): Viewport {
           // `toneMapped: false` so the baked debug hues (a bone's colour, the
           // red fallback flag) render exactly as computed — the scene's neutral
           // tone map would otherwise desaturate them and blur the flag.
+          release(object, false)
           object.material = new MeshBasicMaterial({ vertexColors: true, toneMapped: false })
         }
       })
-      if (model !== null) {
-        overlay.position.copy(model.position)
-        overlay.quaternion.copy(model.quaternion)
-        overlay.scale.copy(model.scale)
-        model.visible = false
-      }
+      syncPlacement()
+      if (model !== null) model.visible = false
       // Hide the octahedral bones so they do not sit over the painted weights.
       if (fittedSkeleton !== null) fittedSkeleton.visible = false
       scene.add(overlay)
@@ -1340,6 +1366,7 @@ export function createViewport(): Viewport {
     },
 
     stop(): void {
+      request++
       if (overlay !== null) {
         scene.remove(overlay)
         release(overlay)
@@ -1391,7 +1418,7 @@ export function createViewport(): Viewport {
       // The fitted rig supersedes the model's own; don't draw both.
       if (importedSkeleton !== null) importedSkeleton.visible = false
       if (fittedSkeleton !== null) {
-        scene.remove(fittedSkeleton)
+        rigSpace.remove(fittedSkeleton)
         fittedSkeleton.geometry.dispose()
         fittedSkeleton = null
       }
@@ -1406,7 +1433,7 @@ export function createViewport(): Viewport {
       // than through it: a skeleton the body hides is one nobody can check.
       fittedSkeleton = new Mesh(geometry, boneMaterial)
       fittedSkeleton.renderOrder = 1
-      scene.add(fittedSkeleton)
+      rigSpace.add(fittedSkeleton)
       if (onEdit !== undefined) startFittedEditing(positions, parents, onEdit)
     },
 
@@ -1418,7 +1445,7 @@ export function createViewport(): Viewport {
     clearFittedSkeleton(): void {
       clearFittedEditing()
       if (fittedSkeleton !== null) {
-        scene.remove(fittedSkeleton)
+        rigSpace.remove(fittedSkeleton)
         fittedSkeleton.geometry.dispose()
         fittedSkeleton = null
       }
@@ -1445,7 +1472,7 @@ export function createViewport(): Viewport {
 
     setMarkers(markers: readonly { id: string; position: readonly [number, number, number]; color: number }[]): void {
       for (const sprite of markerSprites) {
-        scene.remove(sprite)
+        rigSpace.remove(sprite)
         sprite.material.dispose()
       }
       markerSprites = []
@@ -1462,7 +1489,7 @@ export function createViewport(): Viewport {
         sprite.scale.setScalar(radius)
         sprite.renderOrder = 3
         sprite.userData['slot'] = marker.id
-        scene.add(sprite)
+        rigSpace.add(sprite)
         markerSprites.push(sprite)
       }
     },
@@ -1481,7 +1508,7 @@ export function createViewport(): Viewport {
       loupeShown = false
       if (loupeEl !== null) loupeEl.hidden = true
       for (const sprite of markerSprites) {
-        scene.remove(sprite)
+        rigSpace.remove(sprite)
         sprite.material.dispose()
       }
       markerSprites = []

@@ -102,6 +102,9 @@ pub enum BridgeError {
         /// The tail of the DCC's stderr, for the reason.
         stderr: String,
     },
+    /// A running Blender's add-on turned the request down.
+    #[error("Blender refused the request: {0}")]
+    Refused(String),
     /// The report the DCC wrote was not the JSON this expects.
     #[error("the DCC report did not parse: {0}")]
     BadReport(String),
@@ -138,14 +141,80 @@ pub fn parse_report(json: &str) -> Result<BlenderReport, BridgeError> {
     serde_json::from_str(json).map_err(|e| BridgeError::BadReport(e.to_string()))
 }
 
+/// A private temp folder, removed with everything in it when dropped.
+///
+/// The render functions hand it back with the images: hold it while reading them.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Result<Self, BridgeError> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("m2m-{}-{stamp}-{next}", std::process::id()));
+        std::fs::create_dir(&path).map_err(spawn_error)?;
+        Ok(Self(path))
+    }
+
+    /// Where it is.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) -> Result<PathBuf, BridgeError> {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).map_err(spawn_error)?;
+        Ok(path)
+    }
+
+    /// The PNGs in it, in name order; `nothing` is the error when there are none.
+    fn pngs(&self, nothing: &str) -> Result<Vec<PathBuf>, BridgeError> {
+        let mut pngs: Vec<PathBuf> = std::fs::read_dir(&self.0)
+            .map_err(spawn_error)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+            .collect();
+        pngs.sort();
+        if pngs.is_empty() {
+            return Err(BridgeError::Spawn(nothing.to_owned()));
+        }
+        Ok(pngs)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn spawn_error(error: std::io::Error) -> BridgeError {
+    BridgeError::Spawn(error.to_string())
+}
+
+/// Runs a command to completion; a non-zero exit is an error carrying the last
+/// few lines of stderr, where the reason is (the rest is the tool's banner).
+fn run(command: &mut std::process::Command) -> Result<std::process::Output, BridgeError> {
+    let output = command.output().map_err(spawn_error)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(BridgeError::Failed {
+            code: output.status.code().unwrap_or(-1),
+            stderr: stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | "),
+        });
+    }
+    Ok(output)
+}
+
 /// Runs a DCC on an embedded inspection script and returns the JSON report it
 /// wrote to a file — the mechanism the Blender and Maya bridges share.
 ///
-/// Writes `model_bytes` and `script_source` to temp files, spawns `exe` with the
-/// arguments `build_args` derives from the (script, model, report) temp paths,
-/// checks the exit status, and reads the report FILE — never stdout, since a
-/// DCC's own progress/licensing chatter would otherwise corrupt the JSON. Temp
-/// files are cleaned however this returns.
+/// Spawns `exe` with the arguments `build_args` derives from the (script, model,
+/// report) temp paths and reads the report FILE — never stdout, since a DCC's own
+/// progress/licensing chatter would otherwise corrupt the JSON.
 ///
 /// # Errors
 ///
@@ -158,42 +227,11 @@ pub(crate) fn run_report(
     script_source: &str,
     build_args: impl Fn(&Path, &Path, &Path) -> Vec<std::ffi::OsString>,
 ) -> Result<String, BridgeError> {
-    let dir = std::env::temp_dir();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let model = dir.join(format!("m2m-bridge-{stamp}.{model_extension}"));
-    let script = dir.join(format!("m2m-bridge-{stamp}.py"));
-    let report = dir.join(format!("m2m-bridge-{stamp}.json"));
-
-    // A guard that removes the temp files however this function returns.
-    struct Cleanup(Vec<PathBuf>);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            for path in &self.0 {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-    let _cleanup = Cleanup(vec![model.clone(), script.clone(), report.clone()]);
-
-    std::fs::write(&model, model_bytes).map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    std::fs::write(&script, script_source).map_err(|e| BridgeError::Spawn(e.to_string()))?;
-
-    let output = std::process::Command::new(exe)
-        .args(build_args(&script, &model, &report))
-        .output()
-        .map_err(|e| BridgeError::Spawn(e.to_string()))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BridgeError::Failed {
-            code: output.status.code().unwrap_or(-1),
-            // The last few lines carry the reason; the rest is the DCC's banner.
-            stderr: stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | "),
-        });
-    }
+    let dir = TempDir::new()?;
+    let model = dir.write(&format!("model.{model_extension}"), model_bytes)?;
+    let script = dir.write("script.py", script_source)?;
+    let report = dir.path().join("report.json");
+    run(std::process::Command::new(exe).args(build_args(&script, &model, &report)))?;
 
     std::fs::read_to_string(&report)
         .map_err(|e| BridgeError::Spawn(format!("the DCC wrote no report file: {e}")))
@@ -203,9 +241,7 @@ pub(crate) fn run_report(
 /// returning the written PNG paths. An optional `frame` renders that frame of an
 /// imported clip, for inspecting a pose mid-animation.
 ///
-/// The PNGs are left in a temp directory for the caller to read and then remove
-/// (unlike a report, they are the result). The model and script temp files are
-/// cleaned here.
+/// The first view is the model's front. The PNGs last as long as the [`TempDir`].
 ///
 /// # Errors
 ///
@@ -216,18 +252,10 @@ pub fn render_views(
     frame: Option<i32>,
     mode: &str,
     blender: &Path,
-) -> Result<Vec<PathBuf>, BridgeError> {
-    let dir = std::env::temp_dir();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let model = dir.join(format!("m2m-render-{stamp}.glb"));
-    let script = dir.join(format!("m2m-render-{stamp}.py"));
-    let out_dir = dir.join(format!("m2m-render-{stamp}"));
-    std::fs::create_dir_all(&out_dir).map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    std::fs::write(&model, glb).map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    std::fs::write(&script, RENDER_SCRIPT).map_err(|e| BridgeError::Spawn(e.to_string()))?;
+) -> Result<(TempDir, Vec<PathBuf>), BridgeError> {
+    let dir = TempDir::new()?;
+    let model = dir.write("model.glb", glb)?;
+    let script = dir.write("script.py", RENDER_SCRIPT)?;
 
     let mut command = std::process::Command::new(blender);
     command
@@ -235,38 +263,15 @@ pub fn render_views(
         .arg(&script)
         .arg("--")
         .arg(&model)
-        .arg(&out_dir)
+        .arg(dir.path())
         .arg(num_views.max(1).to_string())
         .arg(if mode.is_empty() { "solid" } else { mode });
     if let Some(frame) = frame {
         command.arg(frame.to_string());
     }
-    let output = command
-        .output()
-        .map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    // The model and script are ours to clean; the PNGs belong to the caller.
-    let _ = std::fs::remove_file(&model);
-    let _ = std::fs::remove_file(&script);
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BridgeError::Failed {
-            code: output.status.code().unwrap_or(-1),
-            stderr: stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | "),
-        });
-    }
-
-    let mut pngs: Vec<PathBuf> = std::fs::read_dir(&out_dir)
-        .map_err(|e| BridgeError::Spawn(e.to_string()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
-        .collect();
-    pngs.sort();
-    if pngs.is_empty() {
-        return Err(BridgeError::Spawn("Blender rendered no images".to_string()));
-    }
-    Ok(pngs)
+    run(&mut command)?;
+    let pngs = dir.pngs("Blender rendered no images")?;
+    Ok((dir, pngs))
 }
 
 /// Resolves the ffmpeg executable (to encode rendered frames into a video, and
@@ -301,74 +306,43 @@ pub fn ffmpeg_path() -> Result<PathBuf, BridgeError> {
 
 /// Renders every frame of a clip baked into `glb` from one fixed camera, headless.
 ///
-/// Returns the frame PNGs (sorted) and the clip's fps, for [`encode_video`] to
-/// turn into a movie. The frames are named `frame_%04d.png` in a temp dir the
-/// caller cleans; the model and script temp files are cleaned here.
+/// Returns the frame PNGs (sorted) and the rate to play them at, for
+/// [`encode_video`]. A long clip is thinned to `max_frames`, and its rate drops to
+/// match so that it still lasts as long. They are named `frame_%04d.png`.
 pub fn render_animation(
     glb: &[u8],
     max_frames: u32,
     blender: &Path,
-) -> Result<(Vec<PathBuf>, u32), BridgeError> {
-    let dir = std::env::temp_dir();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let model = dir.join(format!("m2m-anim-{stamp}.glb"));
-    let script = dir.join(format!("m2m-anim-{stamp}.py"));
-    let out_dir = dir.join(format!("m2m-anim-{stamp}"));
-    std::fs::create_dir_all(&out_dir).map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    std::fs::write(&model, glb).map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    std::fs::write(&script, ANIM_SCRIPT).map_err(|e| BridgeError::Spawn(e.to_string()))?;
-
-    let output = std::process::Command::new(blender)
+) -> Result<(TempDir, Vec<PathBuf>, f32), BridgeError> {
+    let dir = TempDir::new()?;
+    let model = dir.write("model.glb", glb)?;
+    let script = dir.write("script.py", ANIM_SCRIPT)?;
+    let output = run(std::process::Command::new(blender)
         .args(["-b", "--factory-startup", "--python"])
         .arg(&script)
         .arg("--")
         .arg(&model)
-        .arg(&out_dir)
-        .arg(max_frames.max(1).to_string())
-        .output()
-        .map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    let _ = std::fs::remove_file(&model);
-    let _ = std::fs::remove_file(&script);
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BridgeError::Failed {
-            code: output.status.code().unwrap_or(-1),
-            stderr: stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | "),
-        });
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let fps = stdout
+        .arg(dir.path())
+        .arg(max_frames.max(1).to_string()))?;
+    let fps = String::from_utf8_lossy(&output.stdout)
         .lines()
         .find_map(|l| l.strip_prefix("FPS "))
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(24);
-
-    let mut pngs: Vec<PathBuf> = std::fs::read_dir(&out_dir)
-        .map_err(|e| BridgeError::Spawn(e.to_string()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
-        .collect();
-    pngs.sort();
-    if pngs.is_empty() {
-        return Err(BridgeError::Spawn("Blender rendered no frames".to_string()));
-    }
-    Ok((pngs, fps))
+        .unwrap_or(24.0);
+    let pngs = dir.pngs("Blender rendered no frames")?;
+    Ok((dir, pngs, fps))
 }
 
 /// Encodes `frames_dir`'s `frame_%04d.png` sequence into an mp4 at `out`, `fps`.
 pub fn encode_video(
     frames_dir: &Path,
-    fps: u32,
+    fps: f32,
     out: &Path,
     ffmpeg: &Path,
 ) -> Result<(), BridgeError> {
     let pattern = frames_dir.join("frame_%04d.png");
-    let output = std::process::Command::new(ffmpeg)
-        .args(["-y", "-framerate", &fps.max(1).to_string(), "-i"])
+    run(std::process::Command::new(ffmpeg)
+        .args(["-y", "-framerate", &fps.max(0.1).to_string(), "-i"])
         .arg(&pattern)
         .args([
             "-c:v",
@@ -378,69 +352,45 @@ pub fn encode_video(
             "-movflags",
             "+faststart",
         ])
-        .arg(out)
-        .output()
-        .map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BridgeError::Failed {
-            code: output.status.code().unwrap_or(-1),
-            stderr: stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | "),
-        });
-    }
+        .arg(out))?;
     Ok(())
 }
 
-/// Samples up to `count` evenly-spaced frames from `video` into a temp dir, for
-/// a side-by-side comparison against a rendered clip. Returns the frame PNGs.
+/// The last timestamp ffmpeg reached, in seconds, from its progress output.
+fn last_time_in(progress: &str) -> Option<f32> {
+    let clock = progress.rsplit("time=").next()?.split_whitespace().next()?;
+    clock.split(':').try_fold(0.0, |total, part| {
+        Some(total * 60.0 + part.parse::<f32>().ok()?)
+    })
+}
+
+/// Samples `count` frames spread evenly over the whole of `video`, for a
+/// side-by-side comparison against a rendered clip.
 pub fn sample_video_frames(
     video: &Path,
     count: u32,
     ffmpeg: &Path,
-) -> Result<Vec<PathBuf>, BridgeError> {
-    let dir = std::env::temp_dir();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let out_dir = dir.join(format!("m2m-ref-{stamp}"));
-    std::fs::create_dir_all(&out_dir).map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    let pattern = out_dir.join("ref_%04d.png");
-    // `thumbnail=N` picks representative frames; capped by -frames:v.
-    let count = count.clamp(1, 64);
-    let output = std::process::Command::new(ffmpeg)
+) -> Result<(TempDir, Vec<PathBuf>), BridgeError> {
+    let dir = TempDir::new()?;
+    // Played through once to learn where the picture ends. The duration in the
+    // header is missing from browser recordings, and counts audio that runs on.
+    let played = run(std::process::Command::new(ffmpeg)
         .arg("-i")
         .arg(video)
-        .args([
-            "-vf",
-            &format!("thumbnail={},scale=512:-1", 300 / count.max(1)),
-            "-frames:v",
-            &count.to_string(),
-            "-vsync",
-            "0",
-        ])
-        .arg(&pattern)
-        .output()
-        .map_err(|e| BridgeError::Spawn(e.to_string()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BridgeError::Failed {
-            code: output.status.code().unwrap_or(-1),
-            stderr: stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | "),
-        });
-    }
-    let mut pngs: Vec<PathBuf> = std::fs::read_dir(&out_dir)
-        .map_err(|e| BridgeError::Spawn(e.to_string()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
-        .collect();
-    pngs.sort();
-    if pngs.is_empty() {
-        return Err(BridgeError::Spawn(
-            "ffmpeg sampled no frames from the reference".to_string(),
-        ));
-    }
-    Ok(pngs)
+        .args(["-map", "0:v:0", "-f", "null", "-"]))?;
+    let duration = last_time_in(&String::from_utf8_lossy(&played.stderr))
+        .filter(|seconds| *seconds > 0.0)
+        .ok_or_else(|| BridgeError::Spawn("ffmpeg could not read the reference video".into()))?;
+    let count = count.clamp(1, 64);
+    let rate = count as f32 / duration;
+    run(std::process::Command::new(ffmpeg)
+        .arg("-i")
+        .arg(video)
+        .args(["-map", "0:v:0", "-vf", &format!("fps={rate},scale=512:-1")])
+        .args(["-frames:v", &count.to_string()])
+        .arg(dir.path().join("ref_%04d.png")))?;
+    let pngs = dir.pngs("ffmpeg sampled no frames from the reference")?;
+    Ok((dir, pngs))
 }
 
 /// Imports `bytes` in headless Blender and returns what it found.
@@ -475,4 +425,55 @@ pub fn inspect(
         },
     )?;
     parse_report(&json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_temp_folder_goes_when_its_guard_does() {
+        let dir = TempDir::new().expect("creates");
+        dir.write("a.png", b"x").expect("writes");
+        assert_eq!(dir.pngs("none").expect("lists").len(), 1);
+        let path = dir.path().to_owned();
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    /// The samples span the video, a half from each side of the cut.
+    #[test]
+    fn reference_frames_span_the_whole_video() {
+        let progress = "time=00:00:01.00 speed=1x\rframe=9 time=00:01:02.50 speed=1x";
+        assert_eq!(last_time_in(progress), Some(62.5));
+        let Ok(ffmpeg) = ffmpeg_path() else {
+            return; // CI has no ffmpeg
+        };
+        let dir = TempDir::new().unwrap();
+        let video = dir.path().join("ref.mp4");
+        // Two seconds of black, then two of white.
+        run(std::process::Command::new(&ffmpeg)
+            .args(["-f", "lavfi", "-i", "color=black:s=64x64:d=2"])
+            .args(["-f", "lavfi", "-i", "color=white:s=64x64:d=2"])
+            .args(["-filter_complex", "[0][1]concat=n=2"])
+            .arg(&video))
+        .expect("makes a video");
+        // As a browser records it: no duration in the header, few frames a second.
+        let recording = dir.path().join("ref.webm");
+        run(std::process::Command::new(&ffmpeg)
+            .arg("-i")
+            .arg(&video)
+            .args(["-r", "5", "-c:v", "libvpx", "-live", "1", "-f", "webm"])
+            .arg(&recording))
+        .expect("makes a recording");
+        let (_live, live) = sample_video_frames(&recording, 4, &ffmpeg).expect("samples");
+        assert_eq!(live.len(), 4);
+
+        let (_frames, pngs) = sample_video_frames(&video, 4, &ffmpeg).expect("samples");
+        assert_eq!(pngs.len(), 4);
+        let bytes: Vec<_> = pngs.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        assert_eq!(bytes[0], bytes[1], "both black");
+        assert_eq!(bytes[2], bytes[3], "both white");
+        assert_ne!(bytes[1], bytes[2]);
+    }
 }

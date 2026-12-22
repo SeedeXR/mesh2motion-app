@@ -30,7 +30,8 @@ pub struct GraftBone {
     pub translation: [f32; 3],
     /// Local rest rotation, xyzw.
     pub rotation: [f32; 4],
-    /// Column-major inverse bind matrix.
+    /// Inverse of the bone's world transform at rest, column-major. Each mesh
+    /// node's own transform is folded in when its skin is written.
     pub inverse_bind: [f32; 16],
 }
 
@@ -73,7 +74,9 @@ const TRIANGLES: u64 = 4;
 /// `per_primitive` gives the skin for each **triangle** primitive of the model,
 /// in the order the reader visits them (meshes in index order, primitives in
 /// index order) — the same order the bind's merged mesh was built in, so the
-/// weights line up. A mismatch between the vertex counts here and in the file is
+/// weights line up. `node_worlds` is where each node's mesh stands
+/// ([`super::Document::mesh_transforms`]). A mismatch between the vertex counts
+/// here and in the file is
 /// an error, never a silent misalignment.
 ///
 /// # Errors
@@ -83,6 +86,7 @@ const TRIANGLES: u64 = 4;
 pub fn graft_skin(
     model: &[u8],
     bones: &[GraftBone],
+    node_worlds: &[glam::Mat4],
     per_primitive: &[GraftPrimitiveSkin],
     animation: Option<&GraftAnimation>,
 ) -> Result<Vec<u8>, GlbError> {
@@ -94,7 +98,9 @@ pub fn graft_skin(
     ensure_array(obj, "bufferViews");
     ensure_array(obj, "accessors");
     ensure_array(obj, "nodes");
-    ensure_array(obj, "skins");
+    // The mesh is about to leave its old skeleton, if it had one.
+    drop_skeleton_animation(obj);
+    obj.insert("skins".into(), json!([]));
 
     // Attach JOINTS_0/WEIGHTS_0 to each triangle primitive, in read order.
     let mut primitive_paths: Vec<(usize, usize)> = Vec::new();
@@ -158,13 +164,11 @@ pub fn graft_skin(
             .get_mut("attributes")
             .and_then(Value::as_object_mut)
             .ok_or_else(|| GlbError::Serialize("primitive has no attributes".into()))?;
+        // A second influence set would keep pulling on the old bones' slots.
+        attributes.retain(|name, _| !name.starts_with("JOINTS_") && !name.starts_with("WEIGHTS_"));
         attributes.insert("JOINTS_0".into(), json!(joints));
         attributes.insert("WEIGHTS_0".into(), json!(weights));
     }
-
-    // The inverse bind matrices, one accessor for all bones.
-    let ibm: Vec<f32> = bones.iter().flat_map(|b| b.inverse_bind).collect();
-    let ibm_accessor = push_accessor(obj, &mut bin, &f32_bytes(&ibm), bones.len(), F32, "MAT4");
 
     // A node per bone. glTF stores children, so parents are inverted here.
     let node_base = obj["nodes"].as_array().map_or(0, Vec::len);
@@ -188,25 +192,43 @@ pub fn graft_skin(
         obj["nodes"].as_array_mut().unwrap().push(node);
     }
 
-    // The skin, and the scene roots for its bones.
+    // Every node that draws a mesh is skinned. `jointWorld * IBM` has to equal the
+    // mesh node's world at rest, so meshes placed differently need different
+    // inverse binds and therefore different skins.
     let joints: Vec<usize> = (0..bones.len()).map(|b| node_base + b).collect();
     let root_bone = bones.iter().position(|b| b.parent.is_none()).unwrap_or(0);
-    obj["skins"].as_array_mut().unwrap().push(json!({
-        "joints": joints,
-        "inverseBindMatrices": ibm_accessor,
-        "skeleton": node_base + root_bone,
-    }));
-    let skin_index = obj["skins"].as_array().unwrap().len() - 1;
-
-    // Every node that draws a mesh is now skinned by that skin.
-    if let Some(nodes) = obj["nodes"].as_array_mut() {
-        for node in nodes.iter_mut() {
-            if node.get("mesh").is_some() {
-                node.as_object_mut()
-                    .unwrap()
-                    .insert("skin".into(), json!(skin_index));
-            }
+    let mut skins: Vec<(glam::Mat4, usize)> = Vec::new();
+    for node in 0..node_base {
+        let Some(object) = obj["nodes"][node].as_object_mut() else {
+            continue;
+        };
+        if !object.contains_key("mesh") {
+            object.remove("skin");
+            continue;
         }
+        let placed = node_worlds.get(node).copied().unwrap_or_default();
+        let skin = match skins.iter().find(|(world, _)| *world == placed) {
+            Some(&(_, skin)) => skin,
+            None => {
+                let binds: Vec<f32> = bones
+                    .iter()
+                    .flat_map(|b| {
+                        (glam::Mat4::from_cols_array(&b.inverse_bind) * placed).to_cols_array()
+                    })
+                    .collect();
+                let binds =
+                    push_accessor(obj, &mut bin, &f32_bytes(&binds), bones.len(), F32, "MAT4");
+                let list = obj["skins"].as_array_mut().unwrap();
+                list.push(json!({
+                    "joints": joints,
+                    "inverseBindMatrices": binds,
+                    "skeleton": node_base + root_bone,
+                }));
+                skins.push((placed, list.len() - 1));
+                list.len() - 1
+            }
+        };
+        obj["nodes"][node]["skin"] = json!(skin);
     }
 
     // The skeleton's roots join the scene so the armature is actually present.
@@ -223,6 +245,40 @@ pub fn graft_skin(
         &serde_json::to_vec(&root).map_err(|e| GlbError::Serialize(e.to_string()))?,
         &bin,
     ))
+}
+
+/// Removes the channels that drive the file's existing joints.
+///
+/// Those joints no longer deform anything once the mesh is bound to the grafted
+/// bones, so their clips would play and move nothing. They would also shadow the
+/// grafted clip in any reader that looks a clip up by name.
+fn drop_skeleton_animation(obj: &mut serde_json::Map<String, Value>) {
+    let old: std::collections::HashSet<u64> = obj
+        .get("skins")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|skin| skin.get("joints").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_u64)
+        .collect();
+    let Some(animations) = obj.get_mut("animations").and_then(Value::as_array_mut) else {
+        return;
+    };
+    animations.retain_mut(|animation| {
+        let Some(channels) = animation.get_mut("channels").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        channels.retain(|channel| {
+            let node = channel.pointer("/target/node").and_then(Value::as_u64);
+            !node.is_some_and(|n| old.contains(&n))
+        });
+        !channels.is_empty()
+    });
+    // glTF forbids an empty array here.
+    if animations.is_empty() {
+        obj.remove("animations");
+    }
 }
 
 /// Splits a `.glb` into its JSON (as a mutable `Value`) and a copy of its binary
@@ -368,7 +424,6 @@ fn graft_animation(
     animation: &GraftAnimation,
     node_base: usize,
 ) -> Result<(), GlbError> {
-    ensure_array(obj, "animations");
     let mut samplers = Vec::new();
     let mut channels = Vec::new();
     for channel in &animation.channels {
@@ -409,6 +464,7 @@ fn graft_animation(
         }));
     }
     if !channels.is_empty() {
+        ensure_array(obj, "animations");
         obj["animations"].as_array_mut().unwrap().push(json!({
             "name": animation.name,
             "samplers": samplers,

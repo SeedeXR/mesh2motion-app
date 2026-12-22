@@ -271,6 +271,25 @@ fn matrix_scale(m: DMat4) -> DVec3 {
 /// the node and everything under it; reporting it is the deliberate
 /// divergence, since `glam`'s `inverse()` would hand back NaN instead.
 pub fn generate_transform(d: &TransformData, parent: Option<ParentTransform>) -> Option<DMat4> {
+    generate_rotated(d, local_rotation(d), parent)
+}
+
+/// A node's own turn: `Lcl_Rotation` between its pre- and post-rotation.
+pub(crate) fn local_rotation(d: &TransformData) -> DMat4 {
+    // Pre- and post-rotation always use the DEFAULT order, even when the node
+    // declares another: a node's RotationOrder governs Lcl_Rotation only. Maya
+    // writes joint orientation into PreRotation and depends on this.
+    euler_matrix(d.pre_rotation, EulerOrder::default())
+        * euler_matrix(d.rotation, d.euler_order)
+        * euler_matrix(d.post_rotation, EulerOrder::default()).inverse()
+}
+
+/// [`generate_transform`] with the turn given, as an animation key gives it.
+pub(crate) fn generate_rotated(
+    d: &TransformData,
+    local_rotation: DMat4,
+    parent: Option<ParentTransform>,
+) -> Option<DMat4> {
     let (parent_local, parent_world) = match parent {
         Some(p) => (p.local, p.world),
         None => (DMat4::IDENTITY, DMat4::IDENTITY),
@@ -280,20 +299,12 @@ pub fn generate_transform(d: &TransformData, parent: Option<ParentTransform>) ->
     }
 
     let translation_m = DMat4::from_translation(d.translation);
-    // Pre- and post-rotation always use the DEFAULT order, even when the node
-    // declares another: a node's RotationOrder governs Lcl_Rotation only. Maya
-    // writes joint orientation into PreRotation and depends on this.
-    let pre_rotation_m = euler_matrix(d.pre_rotation, EulerOrder::default());
-    let rotation_m = euler_matrix(d.rotation, d.euler_order);
-    let post_rotation_m = euler_matrix(d.post_rotation, EulerOrder::default()).inverse();
     let scaling_m = DMat4::from_scale(d.scale);
 
     let scaling_offset_m = DMat4::from_translation(d.scaling_offset);
     let scaling_pivot_m = DMat4::from_translation(d.scaling_pivot);
     let rotation_offset_m = DMat4::from_translation(d.rotation_offset);
     let rotation_pivot_m = DMat4::from_translation(d.rotation_pivot);
-
-    let local_rotation = pre_rotation_m * rotation_m * post_rotation_m;
 
     // Split the parent's world matrix into rotation and scale/shear, so the
     // inheritance mode can reassemble them in its own order.
@@ -322,9 +333,7 @@ pub fn generate_transform(d: &TransformData, parent: Option<ParentTransform>) ->
     let local = translation_m
         * rotation_offset_m
         * rotation_pivot_m
-        * pre_rotation_m
-        * rotation_m
-        * post_rotation_m
+        * local_rotation
         * rotation_pivot_m.inverse()
         * scaling_offset_m
         * scaling_pivot_m

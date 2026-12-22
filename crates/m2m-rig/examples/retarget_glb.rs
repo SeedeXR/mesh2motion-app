@@ -22,7 +22,6 @@ struct Rig {
     nodes: Vec<usize>,
     skeleton: Skeleton,
     rotations: RestRotations,
-    translations: RestTranslations,
 }
 
 fn read(path: &str) -> Result<Rig, Box<dyn std::error::Error>> {
@@ -88,13 +87,6 @@ fn read(path: &str) -> Result<Rig, Box<dyn std::error::Error>> {
                 .joints
                 .iter()
                 .map(|&j| Quat::from_array(document.nodes[j].transform.rotation))
-                .collect(),
-        },
-        translations: RestTranslations {
-            local: skin
-                .joints
-                .iter()
-                .map(|&j| Vec3::from(document.nodes[j].transform.translation))
                 .collect(),
         },
         document,
@@ -178,8 +170,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
         let moved_translations = retarget_translations(
-            &source.translations,
-            &target.translations,
+            &source.skeleton,
+            &RestTranslations::new(&source.skeleton, &source.rotations),
+            &RestTranslations::new(&target.skeleton, &target.rotations),
             &source_to_target,
             &translations,
             scale,

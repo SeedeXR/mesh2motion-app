@@ -68,6 +68,9 @@ pub struct Import {
     pub skinned_meshes: usize,
     /// Animation clip names, in file order.
     pub clips: Vec<String>,
+    /// FBX animation layers past the first, blend-shape channels, and easing past
+    /// what one scene may hold. None is carried, so a clip with any plays with something missing.
+    pub motion_not_carried: usize,
     /// Vertices (FBX) or primitives (glTF) whose influences past the fourth are
     /// not carried.
     ///
@@ -151,7 +154,7 @@ fn read_any(bytes: &[u8]) -> Result<Source, ImportError> {
 fn from_fbx(scene: &Scene) -> Import {
     let models = model::parse_all(scene);
     let (skins, _) = skin::parse_all(scene);
-    let (clips, _) = animation::parse_all(scene, &models);
+    let (clips, motion) = animation::playable(scene, &models);
 
     // Bones in hierarchy order, roots first, which is the order a rebuild
     // needs and the order a user reads a skeleton in.
@@ -175,6 +178,9 @@ fn from_fbx(scene: &Scene) -> Import {
         bones,
         skinned_meshes: skins.len(),
         clips: clips.into_iter().map(|c| c.name).collect(),
+        motion_not_carried: motion.extra_layers_skipped
+            + motion.morph_channels_skipped
+            + motion.easing_cut_short,
         over_influence_limit: skins.iter().map(over_weighted_vertices).sum(),
     }
 }
@@ -227,6 +233,7 @@ fn from_glb(document: &glb::Document) -> Import {
         bones,
         skinned_meshes: document.nodes.iter().filter(|n| n.skin.is_some()).count(),
         clips: document.clips.iter().map(|c| c.name.clone()).collect(),
+        motion_not_carried: 0,
         over_influence_limit: document.report.primitives_over_influence_limit,
     }
 }

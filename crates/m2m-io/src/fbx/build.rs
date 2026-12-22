@@ -1183,11 +1183,12 @@ fn animation_curve_node(id: i64, curve: &Curve) -> FbxNode {
                 vec![FbxProperty::F32Array(curve.values.to_vec())],
                 vec![],
             ),
-            // One flag for the whole curve: 24840 is the constant every
-            // exporter in the reference corpus writes for linear keys.
+            // One flag for the whole curve: linear (0x4) with the bits exporters
+            // set beside it. 24840, which this used to write, says cubic (0x8)
+            // over zero slopes, so motion eased to a stop at every single key.
             node(
                 "KeyAttrFlags",
-                vec![FbxProperty::I32Array(vec![24840])],
+                vec![FbxProperty::I32Array(vec![24836])],
                 vec![],
             ),
             node(

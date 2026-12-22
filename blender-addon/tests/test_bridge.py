@@ -130,5 +130,18 @@ def _run():
     print(f"\n{len(tests)} passed")
 
 
+def test_a_header_that_is_not_an_object_is_a_value_error():
+    # The accept loop drops ValueErrors; anything else would end its thread.
+    class Conn:
+        def recv(self, _):
+            return b"[1, 2]\n"
+
+    try:
+        bridge.read_request(Conn())
+    except ValueError:
+        return
+    raise AssertionError("a list header was accepted")
+
+
 if __name__ == "__main__":
     sys.exit(_run())

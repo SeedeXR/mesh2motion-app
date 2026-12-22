@@ -10,8 +10,7 @@
 //! `Bone.000` resolves **0 of 17**.
 
 use glam::{Mat4, Quat, Vec3};
-use m2m_rig::automap::{map_bones, match_chains, signature_of, Skeleton};
-use m2m_rig::template::{ChainKind, Template};
+use m2m_rig::automap::{map_bones, signature_of, Skeleton};
 
 fn asset(relative: &str) -> Vec<u8> {
     // Rig `.glb` files moved to `assets/rigs/` (P3-3d); other fixtures stay in legacy.
@@ -20,11 +19,6 @@ fn asset(relative: &str) -> Vec<u8> {
         None => concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/").to_owned() + relative,
     };
     std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
-}
-
-fn template(manifest: &str) -> Template {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/templates/").to_owned() + manifest;
-    serde_json::from_str(&std::fs::read_to_string(&path).expect("reads")).expect("parses")
 }
 
 /// Reads a rig's skeleton: bone names, parents and world rest positions.
@@ -163,57 +157,6 @@ fn a_rig_with_no_meaningful_names_still_maps() {
     }
 }
 
-/// Left maps to left and right to right, from geometry rather than a suffix.
-///
-/// A rig that labels its left arm `_r` cannot mislead this, because the labels
-/// are never read.
-#[test]
-fn sides_are_taken_from_the_body_not_the_name() {
-    let reference = skeleton_of("rigs/rig-human.glb");
-    let anonymous = strip_names(&reference);
-    let matches = match_chains(&template("human.json"), &reference, &anonymous);
-
-    for chain in ["arm_l", "leg_l", "arm_r", "leg_r"] {
-        let matched = matches
-            .iter()
-            .find(|m| m.template_chain == chain)
-            .unwrap_or_else(|| panic!("{chain} did not match"));
-        let x = matched
-            .bones
-            .iter()
-            .map(|&i| anonymous.positions[i].x)
-            .sum::<f32>()
-            / matched.bones.len() as f32;
-        if chain.ends_with("_l") {
-            assert!(x > 0.0, "{chain} matched a chain at x {x}");
-        } else {
-            assert!(x < 0.0, "{chain} matched a chain at x {x}");
-        }
-    }
-}
-
-/// No incoming chain is handed to two template chains.
-#[test]
-fn a_chain_is_claimed_at_most_once() {
-    let reference = skeleton_of("rigs/rig-human.glb");
-    let matches = match_chains(
-        &template("human.json"),
-        &reference,
-        &strip_names(&reference),
-    );
-
-    let mut seen = std::collections::HashSet::new();
-    for matched in &matches {
-        for &bone in &matched.bones {
-            assert!(
-                seen.insert(bone),
-                "bone {bone} was claimed twice, second by {}",
-                matched.template_chain
-            );
-        }
-    }
-}
-
 /// A one-bone chain borrows its direction from its parent rather than reporting
 /// none, so stubs are still told apart.
 ///
@@ -244,33 +187,6 @@ fn a_single_bone_chain_still_has_a_direction() {
             "a stub reported no direction: {:?}",
             signature.direction
         );
-    }
-}
-
-/// Matching the fox template onto the fox rig recovers its four legs.
-#[test]
-fn a_quadruped_maps_its_four_legs() {
-    let reference = skeleton_of("rigs/rig-fox.glb");
-    let fox = template("fox.json");
-    let matches = match_chains(&fox, &reference, &strip_names(&reference));
-
-    let legs: Vec<&m2m_rig::automap::Match> = matches
-        .iter()
-        .filter(|m| m.kind == ChainKind::Limb)
-        .collect();
-    assert_eq!(legs.len(), 4, "a fox has four legs");
-    for leg in legs {
-        let expected = fox
-            .chains
-            .iter()
-            .find(|c| c.name == leg.template_chain)
-            .expect("the chain");
-        let got: Vec<&str> = leg
-            .bones
-            .iter()
-            .map(|&i| reference.names[i].as_str())
-            .collect();
-        assert_eq!(got, expected.bones, "{} mapped wrongly", leg.template_chain);
     }
 }
 
@@ -898,5 +814,33 @@ fn our_own_rig_is_not_taken_for_a_foreign_one() {
             "our own rig looks like {} at coverage {coverage:.2}",
             rig.name
         );
+    }
+}
+
+/// Namespaces come numbered and nested, and many rigs have no fingers at all.
+#[test]
+fn a_namespaced_mixamo_rig_without_fingers_is_recognised() {
+    for prefix in ["mixamorig1:", "Char:mixamorig:", "Armature|mixamorig:"] {
+        let names = mixamo_names(prefix)
+            .into_iter()
+            .filter(|name| {
+                !["Thumb", "Index", "Middle", "Ring", "Pinky"]
+                    .iter()
+                    .any(|d| name.contains(d))
+            })
+            .collect();
+        let rig = named_skeleton(names);
+        let (mapping, strategy) = m2m_rig::automap::map_bones_best(
+            &skeleton_of("rigs/rig-human.glb"),
+            &rig,
+            &known_rigs(),
+            0.5,
+        );
+        assert_eq!(
+            strategy,
+            m2m_rig::automap::Strategy::Known("mixamo".into()),
+            "{prefix}"
+        );
+        assert!(mapping.len() > 15, "{prefix}: {}", mapping.len());
     }
 }

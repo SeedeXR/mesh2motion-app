@@ -187,6 +187,8 @@ export interface Import {
   readonly bones: readonly string[]
   readonly skinned_meshes: number
   readonly clips: readonly string[]
+  /** FBX animation layers past the first and blend-shape channels, which are not carried. */
+  readonly motion_not_carried: number
   /** Vertices (FBX) or primitives (glTF) whose influences past the fourth are dropped. */
   readonly over_influence_limit: number
 }

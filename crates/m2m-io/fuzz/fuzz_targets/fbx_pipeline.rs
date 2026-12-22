@@ -72,4 +72,10 @@ fuzz_target!(|data: &[u8]| {
             );
         }
     }
+
+    // What the app actually does with an FBX: convert, place, write.
+    if let Ok(document) = m2m_io::convert::fbx_to_gltf(&scene) {
+        let _ = document.world_transforms();
+        let _ = m2m_io::glb::write(&document);
+    }
 });

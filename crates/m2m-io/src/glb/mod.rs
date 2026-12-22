@@ -173,6 +173,17 @@ pub struct Trs {
     pub scale: [f32; 3],
 }
 
+impl From<glam::Mat4> for Trs {
+    fn from(matrix: glam::Mat4) -> Self {
+        let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+        Self {
+            translation: translation.to_array(),
+            rotation: rotation.to_array(),
+            scale: scale.to_array(),
+        }
+    }
+}
+
 /// One node of the scene graph.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
@@ -321,6 +332,27 @@ pub struct Document {
     pub report: GlbReport,
 }
 
+impl Primitive {
+    /// Moves the geometry itself, for a node that will no longer do it.
+    pub fn bake(&mut self, matrix: glam::Mat4) {
+        for point in self.positions.chunks_exact_mut(3) {
+            let moved = matrix.transform_point3(glam::Vec3::from_slice(point));
+            point.copy_from_slice(&moved.to_array());
+        }
+        let normal_matrix = matrix.inverse().transpose();
+        for normal in self.normals.chunks_exact_mut(3) {
+            let moved = normal_matrix.transform_vector3(glam::Vec3::from_slice(normal));
+            normal.copy_from_slice(&moved.normalize_or_zero().to_array());
+        }
+        // A mirroring matrix turns triangles inside out unless they are rewound.
+        if matrix.determinant() < 0.0 {
+            for triangle in self.indices.chunks_exact_mut(3) {
+                triangle.swap(1, 2);
+            }
+        }
+    }
+}
+
 impl Document {
     /// Joints of a skin that no vertex is weighted to.
     ///
@@ -379,55 +411,83 @@ impl Document {
             .collect()
     }
 
+    /// Node indices with every parent before its children.
+    ///
+    /// glTF does not require that order, so anything composing down the
+    /// hierarchy walks this instead. Nodes on a parent cycle have no such order
+    /// and come last, in file order. Iterative, because a file chooses its own
+    /// depth and a stack overflow aborts rather than unwinds.
+    pub fn parents_first(&self) -> Vec<usize> {
+        let mut children = vec![Vec::new(); self.nodes.len()];
+        let mut order = Vec::with_capacity(self.nodes.len());
+        for (index, node) in self.nodes.iter().enumerate() {
+            match node.parent.and_then(|p| children.get_mut(p)) {
+                Some(siblings) => siblings.push(index),
+                None => order.push(index),
+            }
+        }
+        let mut next = 0;
+        while let Some(&index) = order.get(next) {
+            order.append(&mut children[index]);
+            next += 1;
+        }
+        let mut placed = vec![false; self.nodes.len()];
+        for &index in &order {
+            placed[index] = true;
+        }
+        order.extend((0..self.nodes.len()).filter(|&index| !placed[index]));
+        order
+    }
+
     /// World transform of every node, composed down the hierarchy.
     ///
-    /// glTF does not require a node to appear after its parent, so this
-    /// resolves each chain on demand and memoises it rather than assuming an
-    /// order. Anything asking where a bone or a mesh actually *is* needs this;
-    /// it was written three times in tests and examples before it was written
-    /// once here.
+    /// Anything asking where a bone or a mesh actually *is* needs this. A
+    /// parent cycle is broken at its first node, which is taken as a root.
     pub fn world_transforms(&self) -> Vec<glam::Mat4> {
-        fn resolve(
-            index: usize,
-            nodes: &[Node],
-            local: &[glam::Mat4],
-            world: &mut [glam::Mat4],
-            done: &mut [bool],
-        ) -> glam::Mat4 {
-            if done[index] {
-                return world[index];
-            }
-            // Marked before recursing: a file whose parent links form a cycle
-            // would otherwise recurse until the stack overflows, which aborts
-            // rather than unwinds. A cycle resolves to the identity instead.
-            done[index] = true;
-            world[index] = match nodes[index].parent {
-                Some(parent) if parent != index => {
-                    resolve(parent, nodes, local, world, done) * local[index]
-                }
-                _ => local[index],
-            };
-            world[index]
+        let mut world: Vec<Option<glam::Mat4>> = vec![None; self.nodes.len()];
+        for index in self.parents_first() {
+            let node = &self.nodes[index];
+            let local = glam::Mat4::from_scale_rotation_translation(
+                glam::Vec3::from(node.transform.scale),
+                glam::Quat::from_array(node.transform.rotation),
+                glam::Vec3::from(node.transform.translation),
+            );
+            let parent = node.parent.and_then(|p| world.get(p).copied().flatten());
+            world[index] = Some(parent.map_or(local, |p| p * local));
         }
+        world.into_iter().map(Option::unwrap_or_default).collect()
+    }
 
-        let local: Vec<glam::Mat4> = self
-            .nodes
-            .iter()
-            .map(|n| {
-                glam::Mat4::from_scale_rotation_translation(
-                    glam::Vec3::from(n.transform.scale),
-                    glam::Quat::from_array(n.transform.rotation),
-                    glam::Vec3::from(n.transform.translation),
-                )
-            })
-            .collect();
-
-        let mut world = vec![glam::Mat4::IDENTITY; self.nodes.len()];
-        let mut done = vec![false; self.nodes.len()];
-        for index in 0..self.nodes.len() {
-            resolve(index, &self.nodes, &local, &mut world, &mut done);
-        }
-        world
+    /// Where each node's mesh stands in the world.
+    ///
+    /// Its node's own transform, except under a skin: glTF then ignores the node
+    /// and lets the joints place the mesh. Exporters leave anything on such a
+    /// node, so believing it lays a giraffe on its side next to its skeleton.
+    // ponytail: one matrix per mesh, which holds while the file rests in its bind
+    // pose. One saved mid-pose keeps its node's; skin each vertex if that matters.
+    pub fn mesh_transforms(&self) -> Vec<glam::Mat4> {
+        let world = self.world_transforms();
+        let placed = |node: &Node| {
+            let skin = self.skins.get(node.skin?)?;
+            let mut binds = skin
+                .joints
+                .iter()
+                .zip(&skin.inverse_bind_matrices)
+                .filter_map(|(&joint, bind)| {
+                    Some(*world.get(joint)? * glam::Mat4::from_cols_array(bind))
+                });
+            let first = binds.next()?;
+            let slack = 1e-3
+                * first
+                    .to_cols_array()
+                    .iter()
+                    .fold(1.0, |m: f32, v| m.max(v.abs()));
+            (first.is_finite() && binds.all(|bind| bind.abs_diff_eq(first, slack))).then_some(first)
+        };
+        let nodes = self.nodes.iter().zip(&world);
+        nodes
+            .map(|(node, world)| placed(node).unwrap_or(*world))
+            .collect()
     }
 
     /// How many distinct glTF meshes the primitives came from.
@@ -451,27 +511,48 @@ impl Document {
     /// With the geometry now in world space, each inverse bind is just the
     /// inverse of its joint's world transform.
     pub fn bake_skinned_meshes(&mut self) {
+        // A node that also carries children, motion or weights stays as it is,
+        // and the mesh moves to a node of its own.
+        let mut busy = vec![false; self.nodes.len()];
+        let parents = self.nodes.iter().filter_map(|n| n.parent);
+        let moved = self.clips.iter().flat_map(|c| &c.channels).map(|c| c.node);
+        let joints = self.skins.iter().flat_map(|s| &s.joints).copied();
+        for node in parents.chain(moved).chain(joints) {
+            if let Some(busy) = busy.get_mut(node) {
+                *busy = true;
+            }
+        }
+        let mut home: Vec<usize> = (0..self.nodes.len()).collect();
+        for n in 0..home.len() {
+            if busy[n] && self.nodes[n].skin.is_some() {
+                home[n] = self.nodes.len();
+                let mut own = self.nodes[n].clone();
+                own.parent = Some(n);
+                own.transform = glam::Mat4::IDENTITY.into();
+                self.nodes[n].skin = None;
+                self.nodes.push(own);
+            }
+        }
+        for node in self.primitives.iter_mut().filter_map(|p| p.node.as_mut()) {
+            *node = home.get(*node).copied().unwrap_or(*node);
+        }
+        // Morph weights belong to the mesh, not to the node that carried it.
+        for channel in self.clips.iter_mut().flat_map(|c| &mut c.channels) {
+            if channel.path == Path::MorphWeights {
+                channel.node = home.get(channel.node).copied().unwrap_or(channel.node);
+            }
+        }
+
         let world = self.world_transforms();
-        let skinned = |n: usize| self.nodes.get(n).is_some_and(|node| node.skin.is_some());
+        let has_skin: Vec<bool> = self.nodes.iter().map(|node| node.skin.is_some()).collect();
+        let skinned = |n: usize| has_skin.get(n).copied().unwrap_or(false);
 
         for primitive in &mut self.primitives {
             let Some(node) = primitive.node.filter(|&n| skinned(n)) else {
                 continue;
             };
             let matrix = world.get(node).copied().unwrap_or(glam::Mat4::IDENTITY);
-            for point in primitive.positions.chunks_exact_mut(3) {
-                let moved = matrix.transform_point3(glam::Vec3::new(point[0], point[1], point[2]));
-                point.copy_from_slice(&moved.to_array());
-            }
-            if !primitive.normals.is_empty() {
-                let normal_matrix = matrix.inverse().transpose();
-                for normal in primitive.normals.chunks_exact_mut(3) {
-                    let moved = normal_matrix
-                        .transform_vector3(glam::Vec3::new(normal[0], normal[1], normal[2]))
-                        .normalize_or_zero();
-                    normal.copy_from_slice(&moved.to_array());
-                }
-            }
+            primitive.bake(matrix);
         }
 
         for skin in &mut self.skins {
@@ -486,11 +567,7 @@ impl Document {
         for node in &mut self.nodes {
             if node.skin.is_some() {
                 node.parent = None;
-                node.transform = Trs {
-                    translation: [0.0; 3],
-                    rotation: [0.0, 0.0, 0.0, 1.0],
-                    scale: [1.0; 3],
-                };
+                node.transform = glam::Mat4::IDENTITY.into();
             }
         }
     }
@@ -996,13 +1073,21 @@ fn json_chunk(bytes: &[u8]) -> Option<&[u8]> {
 /// debug assertions.
 ///
 /// A zero count is rejected for the same reason: the crate computes
-/// `stride * (count - 1)`, which underflows.
+/// `stride * (count - 1)`, which underflows. So is a stride shorter than the
+/// element, which the crate slices past, and a sparse accessor with nothing under
+/// it: its count is backed by no bytes, so forty characters of JSON could ask for
+/// gigabytes of zeros.
 fn accessor_is<'a>(
     accessor: &gltf::Accessor<'a>,
     dimensions: gltf::accessor::Dimensions,
     types: &[gltf::accessor::DataType],
 ) -> bool {
+    let stride = accessor.view().and_then(|view| view.stride());
+    let sparse = accessor.sparse().map(|sparse| sparse.count());
     accessor.count() > 0
+        && accessor.view().is_some()
+        && stride.is_none_or(|stride| stride >= accessor.size())
+        && sparse.is_none_or(|count| (1..=accessor.count()).contains(&count))
         && accessor.dimensions() == dimensions
         && types.contains(&accessor.data_type())
 }
@@ -1383,6 +1468,15 @@ where
                     }
                 };
                 sanitize(&mut values, &mut report.non_finite_values);
+                // Each cubic key is an in-tangent, a value and an out-tangent.
+                // Every consumer here interpolates linearly, so keep the values.
+                if sampler.interpolation() == gltf::animation::Interpolation::CubicSpline {
+                    let width = values.len() / (times.len() * 3).max(1);
+                    values = values
+                        .chunks_exact((width * 3).max(1))
+                        .flat_map(|key| key[width..width * 2].to_vec())
+                        .collect();
+                }
                 duration = times.iter().copied().fold(duration, f32::max);
                 channels.push(Channel {
                     node: channel.target().node().index(),
