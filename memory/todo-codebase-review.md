@@ -81,12 +81,25 @@ Baseline before any change: fmt, clippy, `cargo test --workspace`, tsc, vitest, 
       elephant characters lay on their side beside their skeletons).
 - [x] G7 Two geometries on one FBX model shared a skin (fuzzing).
 - [x] G8 `pose_retarget.rs` measured bones without node scale.
+- [x] G9 `visual_regression.rs` expected the shark's two meshes as one; failing on main too.
+
+## H. Found by `/code-review` before pushing
+- [x] H1 A model still loading when the step changed never appeared.
+- [x] H2 FBX moved as a whole after skinning had the move applied to its mesh twice.
+- [x] H3 A cluster with no `TransformLink` tore its vertices off.
+- [x] H4 FBX -> GLB export failed on a part scaled to zero, and lost shear.
+- [x] H5 Root travel was cut off at the last pelvis key.
+- [x] H6 Reference videos without a header duration (browser recordings) were refused.
+- [x] H7 A material used in two slots shifted every later slot.
+- Not a bug: an attribute with neither view nor sparse data; `gltf` rejects the file.
 
 ## Decided against
 - `inspect` building every track: 10-40 ms on real files, not worth a second path (E15).
 - FBX `DiffuseColor` sRGB -> linear (E13): readers disagree, no reference file to settle it.
 
 ## Follow-ups, not done
+- The app bundle is 154 MB, 145 MB of it assets. CI measures it with LFS pointers, so its
+  64 MB gate passes without seeing them.
 - Base64 textures in ASCII FBX (E13): no sample file to test against.
 - FBX export writes only the first of several materials.
 - "Retarget our clips" always offers the human library, also for a quadruped.

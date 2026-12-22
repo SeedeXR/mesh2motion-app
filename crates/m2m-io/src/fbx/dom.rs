@@ -407,13 +407,21 @@ fn global_setting<'a>(doc: &'a FbxDocument, name: &str) -> Option<&'a FbxPropert
 /// Builds the connection graph from the `Connections` section.
 ///
 /// A connection listed twice is one connection. Kept twice, a mesh would be drawn
-/// twice, and a file could multiply its own geometry for the cost of a line.
+/// twice, and a file could multiply its own geometry for the cost of a line. A
+/// material is the exception: polygons name theirs by position in this list.
 fn collect_links(doc: &FbxDocument) -> HashMap<i64, Links> {
     let mut out: HashMap<i64, Links> = HashMap::new();
     let Some(connections) = doc.root("Connections") else {
         return out;
     };
 
+    let materials: std::collections::HashSet<i64> = doc
+        .roots
+        .iter()
+        .filter(|root| root.name == "Objects")
+        .flat_map(|root| root.children_named("Material"))
+        .filter_map(|m| m.properties.first()?.as_i64())
+        .collect();
     let mut seen = std::collections::HashSet::new();
     for c in connections.children_named("C") {
         // `C` properties are [type, from, to, propertyName?]. The type — "OO"
@@ -429,7 +437,7 @@ fn collect_links(doc: &FbxDocument) -> HashMap<i64, Links> {
             .get(3)
             .and_then(FbxProperty::as_str)
             .map(normalise_name);
-        if !seen.insert((from, to, property.clone())) {
+        if !seen.insert((from, to, property.clone())) && !materials.contains(&from) {
             continue;
         }
 

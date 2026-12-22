@@ -356,17 +356,15 @@ pub fn encode_video(
     Ok(())
 }
 
-/// How long a video lasts, in seconds, from the banner ffmpeg prints about it.
-///
-/// ffprobe would be the direct way to ask, but is not always installed alongside.
-fn duration_in(banner: &str) -> Option<f32> {
-    let clock = banner.split("Duration: ").nth(1)?.split(',').next()?;
-    clock.trim().split(':').try_fold(0.0, |total, part| {
+/// The last timestamp ffmpeg reached, in seconds, from its progress output.
+fn last_time_in(progress: &str) -> Option<f32> {
+    let clock = progress.rsplit("time=").next()?.split_whitespace().next()?;
+    clock.split(':').try_fold(0.0, |total, part| {
         Some(total * 60.0 + part.parse::<f32>().ok()?)
     })
 }
 
-/// Samples `count` frames spread over the whole of `video`, first to last, for a
+/// Samples `count` frames spread evenly over the whole of `video`, for a
 /// side-by-side comparison against a rendered clip.
 pub fn sample_video_frames(
     video: &Path,
@@ -374,25 +372,23 @@ pub fn sample_video_frames(
     ffmpeg: &Path,
 ) -> Result<(TempDir, Vec<PathBuf>), BridgeError> {
     let dir = TempDir::new()?;
-    // With no output named, ffmpeg describes the file and exits non-zero.
-    let about = std::process::Command::new(ffmpeg)
+    // Played through once to learn where the picture ends. The duration in the
+    // header is missing from browser recordings, and counts audio that runs on.
+    let played = run(std::process::Command::new(ffmpeg)
         .arg("-i")
         .arg(video)
-        .output()
-        .map_err(spawn_error)?;
-    let duration = duration_in(&String::from_utf8_lossy(&about.stderr))
+        .args(["-map", "0:v:0", "-f", "null", "-"]))?;
+    let duration = last_time_in(&String::from_utf8_lossy(&played.stderr))
+        .filter(|seconds| *seconds > 0.0)
         .ok_or_else(|| BridgeError::Spawn("ffmpeg could not read the reference video".into()))?;
-    // Seeking to the very end lands past the last frame.
-    let last = (duration - 0.1).max(0.0);
     let count = count.clamp(1, 64);
-    for index in 0..count {
-        let at = last * index as f32 / (count - 1).max(1) as f32;
-        run(std::process::Command::new(ffmpeg)
-            .args(["-ss", &at.to_string(), "-i"])
-            .arg(video)
-            .args(["-frames:v", "1", "-vf", "scale=512:-1"])
-            .arg(dir.path().join(format!("ref_{index:04}.png"))))?;
-    }
+    let rate = count as f32 / duration;
+    run(std::process::Command::new(ffmpeg)
+        .arg("-i")
+        .arg(video)
+        .args(["-map", "0:v:0", "-vf", &format!("fps={rate},scale=512:-1")])
+        .args(["-frames:v", &count.to_string()])
+        .arg(dir.path().join("ref_%04d.png")))?;
     let pngs = dir.pngs("ffmpeg sampled no frames from the reference")?;
     Ok((dir, pngs))
 }
@@ -448,7 +444,8 @@ mod tests {
     /// The samples span the video: the first is its start, the last its end.
     #[test]
     fn reference_frames_span_the_whole_video() {
-        assert_eq!(duration_in("  Duration: 00:01:02.50, start: 0"), Some(62.5));
+        let progress = "time=00:00:01.00 speed=1x\rframe=9 time=00:01:02.50 speed=1x";
+        assert_eq!(last_time_in(progress), Some(62.5));
         let Ok(ffmpeg) = ffmpeg_path() else {
             return; // CI has no ffmpeg
         };
@@ -461,6 +458,17 @@ mod tests {
             .args(["-filter_complex", "[0][1]concat=n=2"])
             .arg(&video))
         .expect("makes a video");
+        // As a browser records it: no duration in the header, few frames a second.
+        let recording = dir.path().join("ref.webm");
+        run(std::process::Command::new(&ffmpeg)
+            .arg("-i")
+            .arg(&video)
+            .args(["-r", "5", "-c:v", "libvpx", "-live", "1", "-f", "webm"])
+            .arg(&recording))
+        .expect("makes a recording");
+        let (_live, live) = sample_video_frames(&recording, 4, &ffmpeg).expect("samples");
+        assert_eq!(live.len(), 4);
+
         let (_frames, pngs) = sample_video_frames(&video, 4, &ffmpeg).expect("samples");
         assert_eq!(pngs.len(), 4);
         let bytes: Vec<_> = pngs.iter().map(|p| std::fs::read(p).unwrap()).collect();

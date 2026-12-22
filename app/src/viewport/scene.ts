@@ -394,6 +394,8 @@ export function createViewport(): Viewport {
   // Bumped by every load and stop; a parse that finishes after a newer one
   // started must not put its stale result on screen.
   let request = 0
+  /** Model loads apart: stopping a clip must not discard the model behind it. */
+  let modelRequest = 0
   // The imported model's own rig, drawn as octahedral bones (like Blender and
   // like the fitted skeleton) rather than three's thin SkeletonHelper lines. A
   // child of the model, so it follows the orient gizmo without any extra work.
@@ -1195,13 +1197,7 @@ export function createViewport(): Viewport {
     canvas: renderer.domElement,
 
     async show(data: ArrayBuffer): Promise<ModelContents> {
-      const mine = ++request
-      const contents = await parseModel(data)
-      if (mine !== request) {
-        release(contents.root)
-        return contents
-      }
-
+      // Before parsing, not after: what the user starts meanwhile is theirs to keep.
       // A new model replaces EVERYTHING the previous one left in the scene.
       // stop() tears down any clip/overlay mesh — playAnimated adds a separate
       // `animated` mesh and hides the imported one, so without this the old
@@ -1218,9 +1214,18 @@ export function createViewport(): Viewport {
         release(model)
         // importedSkeleton was a child of model, so release() disposed it.
         importedSkeleton = null
+        model = null
+      }
+
+      const mine = ++modelRequest
+      const contents = await parseModel(data)
+      if (mine !== modelRequest) {
+        release(contents.root)
+        return contents
       }
 
       model = contents.root
+      model.visible = animated === null && overlay === null
       scene.add(model)
       if (contents.bones > 0) {
         importedSkeleton = importedBoneMesh(model)

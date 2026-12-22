@@ -121,15 +121,16 @@ impl Clip {
 
     /// Every key time in the clip, sorted and deduplicated.
     fn key_times(&self) -> Vec<f32> {
-        let mut times: Vec<f32> = self
-            .tracks
-            .iter()
-            .flat_map(|t| t.times.iter().copied())
-            .collect();
-        times.sort_by(f32::total_cmp);
-        times.dedup();
-        times
+        merged(self.tracks.iter().map(|t| &t.times))
     }
+}
+
+/// Every key time of several tracks, in order and once each.
+fn merged<'a>(tracks: impl Iterator<Item = &'a Vec<f32>>) -> Vec<f32> {
+    let mut times: Vec<f32> = tracks.flatten().copied().collect();
+    times.sort_by(f32::total_cmp);
+    times.dedup();
+    times
 }
 
 /// What retargeting had to leave out.
@@ -669,13 +670,13 @@ fn move_translations(
                 ))
             })
             .collect();
-        let Some(times) = moving.iter().map(|m| &m.0.times).max_by_key(|t| t.len()) else {
+        if moving.is_empty() {
             continue;
-        };
+        }
+        let times = merged(moving.iter().map(|m| &m.0.times));
         let into_target = Mat3::from_quat(frame(target_rest, target_bone).inverse()) * change;
         out.push(TranslationTrack {
             bone: target_bone,
-            times: times.clone(),
             translations: times
                 .iter()
                 .map(|&time| {
@@ -689,6 +690,7 @@ fn move_translations(
                     target_rest_offset + into_target * offset
                 })
                 .collect(),
+            times,
         });
     }
     out
@@ -697,6 +699,36 @@ fn move_translations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_roots_travel_outlasts_the_pelvis_keys() {
+        let source = rig(&[
+            ("root", None, [0.0; 3]),
+            ("pelvis", Some(0), [0.0, 1.0, 0.0]),
+        ]);
+        let target = rig(&[("Hips", None, [0.0, 1.0, 0.0])]);
+        let still = |bones| RestRotations {
+            local: vec![Quat::IDENTITY; bones],
+        };
+        let track = |bone, times: &[f32], x: &[f32], y| TranslationTrack {
+            bone,
+            times: times.to_vec(),
+            translations: x.iter().map(|&x| Vec3::new(x, y, 0.0)).collect(),
+        };
+        let moved = retarget_translations(
+            &source,
+            &RestTranslations::new(&source, &still(2)),
+            &RestTranslations::new(&target, &still(1)),
+            &HashMap::from([(0, 0), (1, 0)]),
+            &[
+                track(0, &[0.0, 2.0], &[0.0, 4.0], 0.0),
+                track(1, &[0.0, 0.5, 1.0], &[0.0; 3], 1.0),
+            ],
+            1.0,
+        );
+        assert_eq!(moved[0].times, [0.0, 0.5, 1.0, 2.0]);
+        assert_eq!(moved[0].translations[3], Vec3::new(4.0, 1.0, 0.0));
+    }
 
     fn rig(bones: &[(&str, Option<usize>, [f32; 3])]) -> Skeleton {
         Skeleton {

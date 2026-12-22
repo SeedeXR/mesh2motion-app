@@ -173,6 +173,17 @@ pub struct Trs {
     pub scale: [f32; 3],
 }
 
+impl From<glam::Mat4> for Trs {
+    fn from(matrix: glam::Mat4) -> Self {
+        let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+        Self {
+            translation: translation.to_array(),
+            rotation: rotation.to_array(),
+            scale: scale.to_array(),
+        }
+    }
+}
+
 /// One node of the scene graph.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
@@ -319,6 +330,27 @@ pub struct Document {
     pub clips: Vec<Clip>,
     /// What was skipped.
     pub report: GlbReport,
+}
+
+impl Primitive {
+    /// Moves the geometry itself, for a node that will no longer do it.
+    pub fn bake(&mut self, matrix: glam::Mat4) {
+        for point in self.positions.chunks_exact_mut(3) {
+            let moved = matrix.transform_point3(glam::Vec3::from_slice(point));
+            point.copy_from_slice(&moved.to_array());
+        }
+        let normal_matrix = matrix.inverse().transpose();
+        for normal in self.normals.chunks_exact_mut(3) {
+            let moved = normal_matrix.transform_vector3(glam::Vec3::from_slice(normal));
+            normal.copy_from_slice(&moved.normalize_or_zero().to_array());
+        }
+        // A mirroring matrix turns triangles inside out unless they are rewound.
+        if matrix.determinant() < 0.0 {
+            for triangle in self.indices.chunks_exact_mut(3) {
+                triangle.swap(1, 2);
+            }
+        }
+    }
 }
 
 impl Document {
@@ -488,19 +520,7 @@ impl Document {
                 continue;
             };
             let matrix = world.get(node).copied().unwrap_or(glam::Mat4::IDENTITY);
-            for point in primitive.positions.chunks_exact_mut(3) {
-                let moved = matrix.transform_point3(glam::Vec3::new(point[0], point[1], point[2]));
-                point.copy_from_slice(&moved.to_array());
-            }
-            if !primitive.normals.is_empty() {
-                let normal_matrix = matrix.inverse().transpose();
-                for normal in primitive.normals.chunks_exact_mut(3) {
-                    let moved = normal_matrix
-                        .transform_vector3(glam::Vec3::new(normal[0], normal[1], normal[2]))
-                        .normalize_or_zero();
-                    normal.copy_from_slice(&moved.to_array());
-                }
-            }
+            primitive.bake(matrix);
         }
 
         for skin in &mut self.skins {
@@ -515,23 +535,14 @@ impl Document {
         // Whatever hangs off a flattened node keeps its place in the world.
         for (node, world) in self.nodes.iter_mut().zip(&world) {
             if node.parent.is_some_and(&skinned) {
-                let (scale, rotation, translation) = world.to_scale_rotation_translation();
-                node.transform = Trs {
-                    translation: translation.to_array(),
-                    rotation: rotation.to_array(),
-                    scale: scale.to_array(),
-                };
+                node.transform = (*world).into();
             }
         }
 
         for node in &mut self.nodes {
             if node.skin.is_some() {
                 node.parent = None;
-                node.transform = Trs {
-                    translation: [0.0; 3],
-                    rotation: [0.0, 0.0, 0.0, 1.0],
-                    scale: [1.0; 3],
-                };
+                node.transform = glam::Mat4::IDENTITY.into();
             }
         }
     }

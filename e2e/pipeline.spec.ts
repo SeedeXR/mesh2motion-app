@@ -97,3 +97,34 @@ test('clearing the clip search brings clips back after a redraw', async ({ page 
   await page.locator('#clip-search').fill('')
   await expect(page.locator('[data-clip="Walk"]')).toBeVisible()
 })
+
+test('a model still loading when the step changes appears anyway', async ({ page }) => {
+  // Clicked the moment it exists, which is before the parse is done.
+  await page.addInitScript(() => {
+    const watch = new MutationObserver(() => {
+      const button = document.querySelector<HTMLButtonElement>('#rerig')
+      if (button === null) return
+      watch.disconnect()
+      button.click()
+    })
+    watch.observe(document, { childList: true, subtree: true })
+  })
+  await open(page)
+  await expect(page.locator(inspector)).toHaveText('Choose skeleton')
+  const canvas = page.locator('canvas').first()
+  await page.waitForTimeout(1500)
+  // The fox is lit and orange; the bare grid is grey on near-black.
+  const png = (await canvas.screenshot()).toString('base64')
+  const coloured = await page.evaluate(async (data) => {
+    const image = new Image()
+    image.src = `data:image/png;base64,${data}`
+    await image.decode()
+    const context = new OffscreenCanvas(image.width, image.height).getContext('2d')!
+    context.drawImage(image, 0, 0)
+    const pixels = context.getImageData(0, 0, image.width, image.height).data
+    let count = 0
+    for (let i = 0; i < pixels.length; i += 4) if (pixels[i]! - pixels[i + 2]! > 40) count++
+    return count
+  }, png)
+  expect(coloured).toBeGreaterThan(1000)
+})

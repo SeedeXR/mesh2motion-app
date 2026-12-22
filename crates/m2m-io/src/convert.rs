@@ -109,8 +109,7 @@ pub fn fbx_to_gltf(scene: &Scene) -> Result<glb::Document, FbxError> {
     let mut primitives: Vec<glb::Primitive> = Vec::new();
     let mut out_skins: Vec<glb::Skin> = Vec::new();
     let mut materials: Vec<glb::Material> = Vec::new();
-    // Each skin's bones where the mesh was bound to them, in file space.
-    let mut binds: Vec<Vec<DMat4>> = Vec::new();
+    let mut binds: Vec<Option<BindPose>> = Vec::new();
     let (mut meshes, mut corners) = (0, 0);
     // Source Material id -> index into `materials`, so a material shared by two
     // meshes is written once.
@@ -154,11 +153,7 @@ pub fn fbx_to_gltf(scene: &Scene) -> Result<glb::Document, FbxError> {
                 nodes.push(glb::Node {
                     name: nodes[node_index].name.clone(),
                     parent: Some(node_index),
-                    transform: glb::Trs {
-                        translation: [0.0; 3],
-                        rotation: [0.0, 0.0, 0.0, 1.0],
-                        scale: [1.0; 3],
-                    },
+                    transform: glam::Mat4::IDENTITY.into(),
                     skin: None,
                 });
                 nodes.len() - 1
@@ -198,7 +193,7 @@ pub fn fbx_to_gltf(scene: &Scene) -> Result<glb::Document, FbxError> {
                 joints = bound.indices;
                 weights = bound.weights;
                 nodes[node].skin = Some(out_skins.len());
-                binds.push(source.clusters.iter().map(|c| c.transform_link).collect());
+                binds.push(BindPose::of(source));
                 out_skins.push(glb::Skin {
                     joints: joint_nodes,
                     inverse_bind_matrices,
@@ -248,26 +243,57 @@ pub fn fbx_to_gltf(scene: &Scene) -> Result<glb::Document, FbxError> {
     Ok(document)
 }
 
+/// Where a skin's bones and mesh stood when it was bound, in file space.
+struct BindPose {
+    bones: Vec<DMat4>,
+    mesh: DMat4,
+}
+
+impl BindPose {
+    /// `None` when the file does not say, or contradicts itself.
+    ///
+    /// `Transform` takes the mesh into the bone, so `TransformLink * Transform` is
+    /// the mesh, and the same one for every cluster. Measured on the Mixamo and
+    /// MakeHuman rigs, whose 324 clusters all agree.
+    fn of(source: &skin::Skin) -> Option<Self> {
+        let mut meshes = source
+            .clusters
+            .iter()
+            .map(|c| c.transform_link * c.transform);
+        let mesh = meshes.next()?;
+        let slack = 1e-3 * mesh.w_axis.length().max(1.0);
+        let known = source.report.matrices_defaulted == 0
+            && mesh.is_finite()
+            && meshes.all(|other| other.abs_diff_eq(mesh, slack));
+        known.then(|| Self {
+            bones: source.clusters.iter().map(|c| c.transform_link).collect(),
+            mesh,
+        })
+    }
+}
+
 /// Moves each skinned mesh to the pose its bones are in.
 ///
 /// A file saved mid-pose keeps its mesh where it was bound and its bones where
 /// they were left. [`rebind_from_hierarchy`] takes the two as they stand, so
 /// without this the mesh stays behind and every clip bends it off its joints.
 ///
-/// `binds` is each skin's `TransformLink` matrices. They are only believed when
-/// they differ from the bones by a rigid move: exporters also disagree about the
-/// unit those are in (see [`rebind_from_hierarchy`]), and that shows as a scale.
-fn pose_meshes(document: &mut glb::Document, binds: &[Vec<DMat4>], to_gltf: DMat4) {
+/// A bind is only believed when the bones differ from it by a rigid move:
+/// exporters disagree about the unit it is in (see [`rebind_from_hierarchy`]), and
+/// that shows as a scale.
+fn pose_meshes(document: &mut glb::Document, binds: &[Option<BindPose>], to_gltf: DMat4) {
     let world = document.world_transforms();
+    // Per joint, the whole way from a mesh-local point to its posed place.
     let moved: Vec<Option<Vec<DMat4>>> = document
         .skins
         .iter()
         .zip(binds)
-        .map(|(skin, links)| {
+        .map(|(skin, bind)| {
+            let bind = bind.as_ref()?;
             let moves: Vec<DMat4> = skin
                 .joints
                 .iter()
-                .zip(links)
+                .zip(&bind.bones)
                 .map(|(&joint, link)| world[joint].as_dmat4() * (to_gltf * *link).inverse())
                 .collect();
             let rigid = |m: &DMat4| {
@@ -278,7 +304,8 @@ fn pose_meshes(document: &mut glb::Document, binds: &[Vec<DMat4>], to_gltf: DMat
             };
             // A hundredth of a degree or a tenth of a millimetre is rounding.
             let posed = moves.iter().any(|m| !m.abs_diff_eq(DMat4::IDENTITY, 1e-4));
-            (posed && moves.iter().all(rigid)).then_some(moves)
+            let mesh = to_gltf * bind.mesh;
+            (posed && moves.iter().all(rigid)).then(|| moves.iter().map(|m| *m * mesh).collect())
         })
         .collect();
 
@@ -290,8 +317,7 @@ fn pose_meshes(document: &mut glb::Document, binds: &[Vec<DMat4>], to_gltf: DMat
         else {
             continue;
         };
-        let place = world[node].as_dmat4();
-        let back = place.inverse();
+        let back = world[node].as_dmat4().inverse();
         if !back.is_finite() {
             continue;
         }
@@ -304,7 +330,7 @@ fn pose_meshes(document: &mut glb::Document, binds: &[Vec<DMat4>], to_gltf: DMat
             {
                 sum += moves[joint as usize] * f64::from(weight);
             }
-            back * sum * place
+            back * sum
         };
         for vertex in 0..primitive.positions.len() / 3 {
             let blend = blend(vertex);

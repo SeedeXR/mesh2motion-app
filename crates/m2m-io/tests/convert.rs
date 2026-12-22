@@ -562,7 +562,7 @@ fn each_polygon_keeps_its_own_material_and_uv() {
                   ReferenceInformationType: \"Direct\"\n\
                   UV: *12 {\na: 0,0,1,0,0,1,0.5,0,0.25,0,0,0.5\n}\n}\n\
                   LayerElementMaterial: 0 {\nMappingInformationType: \"ByPolygon\"\n\
-                  ReferenceInformationType: \"IndexToDirect\"\nMaterials: *2 {\na: 1,0\n}\n}";
+                  ReferenceInformationType: \"IndexToDirect\"\nMaterials: *2 {\na: 2,1\n}\n}";
     let material = |id: i64, red: f32| {
         format!(
             "Material: {id}, \"Material::m{id}\", \"\" {{\nProperties70:  {{\n\
@@ -570,7 +570,8 @@ fn each_polygon_keeps_its_own_material_and_uv() {
         )
     };
     let objects = triangle("", layers) + &material(5, 0.25) + &material(6, 0.75);
-    let connections = [DRAWN[0], DRAWN[1], (5, 1, ""), (6, 1, "")];
+    // The first material fills two slots, so slot 2 is the second one.
+    let connections = [DRAWN[0], DRAWN[1], (5, 1, ""), (5, 1, ""), (6, 1, "")];
     let document = ascii(&objects, &connections, "");
 
     assert_eq!(document.mesh_count(), 1, "still one mesh");
@@ -613,6 +614,46 @@ fn a_mesh_saved_off_its_bind_pose_follows_its_bones() {
     let points = placed(&document);
     assert!(points.iter().all(|p| p.x < 1e-5), "{points:?}");
     assert!(points.iter().any(|p| p.distance(glam::Vec3::Y) < 1e-5));
+}
+
+/// A character moved as a whole after skinning, and one whose bind is missing:
+/// neither has a pose to catch up with.
+#[test]
+fn a_moved_or_unrecorded_bind_leaves_the_mesh_alone() {
+    let moved = "P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",500,0,0";
+    let bone =
+        format!("Model: 3, \"Model::arm\", \"LimbNode\" {{\nProperties70:  {{\n{moved}\n}}\n}}\n");
+    let identity = "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1";
+    for recorded in [true, false] {
+        let link = if recorded {
+            format!("TransformLink: *16 {{\na: {identity}\n}}\n")
+        } else {
+            String::new()
+        };
+        let skin = format!(
+            "Deformer: 4, \"Deformer::skin\", \"Skin\" {{\n}}\n\
+             Deformer: 5, \"SubDeformer::arm\", \"Cluster\" {{\n\
+             Indexes: *4 {{\na: 0,1,2,3\n}}\nWeights: *4 {{\na: 1,1,1,1\n}}\n\
+             Transform: *16 {{\na: {identity}\n}}\n{link}}}\n"
+        );
+        let connections = [
+            DRAWN[0],
+            DRAWN[1],
+            (3, 0, ""),
+            (4, 2, ""),
+            (5, 4, ""),
+            (3, 5, ""),
+        ];
+        let document = ascii(&(triangle(moved, "") + &bone + &skin), &connections, "");
+        // Five metres over, once.
+        let points = placed(&document);
+        assert!(
+            points
+                .iter()
+                .any(|p| p.distance(glam::Vec3::X * 5.0) < 1e-4),
+            "recorded {recorded}: {points:?}"
+        );
+    }
 }
 
 /// Found by fuzzing: the plain geometry took the skinned one's skin.

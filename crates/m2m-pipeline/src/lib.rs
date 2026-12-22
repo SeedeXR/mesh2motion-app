@@ -1467,8 +1467,11 @@ pub fn export_glb(
     )?)
 }
 
-/// A document's meshes and materials without its skeleton, each mesh placed
-/// where the skeleton had it. The primitives keep their order.
+/// A document's meshes and materials without its skeleton, in world space. The
+/// primitives keep their order.
+///
+/// Baked rather than given a node each, because a world matrix can hold a shear or
+/// a zero scale and a node's rotation cannot.
 fn meshes_only(mut document: m2m_io::glb::Document) -> m2m_io::glb::Document {
     let world = document.world_transforms();
     let mut nodes: Vec<m2m_io::glb::Node> = Vec::new();
@@ -1477,16 +1480,12 @@ fn meshes_only(mut document: m2m_io::glb::Document) -> m2m_io::glb::Document {
         primitive.joints.clear();
         primitive.weights.clear();
         let Some(node) = primitive.node else { continue };
+        primitive.bake(world[node]);
         primitive.node = Some(*placed.entry(node).or_insert_with(|| {
-            let (scale, rotation, translation) = world[node].to_scale_rotation_translation();
             nodes.push(m2m_io::glb::Node {
                 name: document.nodes[node].name.clone(),
                 parent: None,
-                transform: m2m_io::glb::Trs {
-                    translation: translation.to_array(),
-                    rotation: rotation.to_array(),
-                    scale: scale.to_array(),
-                },
+                transform: glam::Mat4::IDENTITY.into(),
                 skin: None,
             });
             nodes.len() - 1
@@ -2738,6 +2737,19 @@ mod tests {
     fn model(relative: &str) -> Vec<u8> {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/").to_owned() + relative;
         std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
+    }
+
+    /// An FBX that hides a prop by scaling it to nothing still exports.
+    #[test]
+    fn a_prop_scaled_to_nothing_still_exports() {
+        let bytes = model("test-files/retarget testing/mixamo-original-rig.fbx");
+        let mut document = m2m_io::import::load(&bytes).expect("reads");
+        let hidden = document.primitives[0].node.expect("a node");
+        document.nodes[hidden].transform.scale = [0.0; 3];
+        let written = m2m_io::glb::write(&super::meshes_only(document)).expect("writes");
+        let back = m2m_io::glb::read(&written).expect("reads back");
+        assert_eq!(back.primitives.len(), 2);
+        assert!(back.primitives[0].positions.iter().all(|v| *v == 0.0));
     }
 
     /// A Mixamo rig starts at its hips, so the library's `root` has no bone of its
