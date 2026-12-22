@@ -448,7 +448,8 @@ impl Document {
     /// inverse of its joint's world transform.
     pub fn bake_skinned_meshes(&mut self) {
         let world = self.world_transforms();
-        let skinned = |n: usize| self.nodes.get(n).is_some_and(|node| node.skin.is_some());
+        let has_skin: Vec<bool> = self.nodes.iter().map(|node| node.skin.is_some()).collect();
+        let skinned = |n: usize| has_skin.get(n).copied().unwrap_or(false);
 
         for primitive in &mut self.primitives {
             let Some(node) = primitive.node.filter(|&n| skinned(n)) else {
@@ -476,6 +477,18 @@ impl Document {
                 if let Some(ibm) = skin.inverse_bind_matrices.get_mut(slot) {
                     *ibm = joint_world.inverse().to_cols_array();
                 }
+            }
+        }
+
+        // Whatever hangs off a flattened node keeps its place in the world.
+        for (node, world) in self.nodes.iter_mut().zip(&world) {
+            if node.parent.is_some_and(&skinned) {
+                let (scale, rotation, translation) = world.to_scale_rotation_translation();
+                node.transform = Trs {
+                    translation: translation.to_array(),
+                    rotation: rotation.to_array(),
+                    scale: scale.to_array(),
+                };
             }
         }
 
@@ -992,13 +1005,21 @@ fn json_chunk(bytes: &[u8]) -> Option<&[u8]> {
 /// debug assertions.
 ///
 /// A zero count is rejected for the same reason: the crate computes
-/// `stride * (count - 1)`, which underflows.
+/// `stride * (count - 1)`, which underflows. So is a stride shorter than the
+/// element, which the crate slices past, and a sparse accessor with nothing under
+/// it: its count is backed by no bytes, so forty characters of JSON could ask for
+/// gigabytes of zeros.
 fn accessor_is<'a>(
     accessor: &gltf::Accessor<'a>,
     dimensions: gltf::accessor::Dimensions,
     types: &[gltf::accessor::DataType],
 ) -> bool {
+    let stride = accessor.view().and_then(|view| view.stride());
+    let sparse = accessor.sparse().map(|sparse| sparse.count());
     accessor.count() > 0
+        && accessor.view().is_some()
+        && stride.is_none_or(|stride| stride >= accessor.size())
+        && sparse.is_none_or(|count| (1..=accessor.count()).contains(&count))
         && accessor.dimensions() == dimensions
         && types.contains(&accessor.data_type())
 }
@@ -1379,6 +1400,15 @@ where
                     }
                 };
                 sanitize(&mut values, &mut report.non_finite_values);
+                // Each cubic key is an in-tangent, a value and an out-tangent.
+                // Every consumer here interpolates linearly, so keep the values.
+                if sampler.interpolation() == gltf::animation::Interpolation::CubicSpline {
+                    let width = values.len() / (times.len() * 3).max(1);
+                    values = values
+                        .chunks_exact((width * 3).max(1))
+                        .flat_map(|key| key[width..width * 2].to_vec())
+                        .collect();
+                }
                 duration = times.iter().copied().fold(duration, f32::max);
                 channels.push(Channel {
                     node: channel.target().node().index(),

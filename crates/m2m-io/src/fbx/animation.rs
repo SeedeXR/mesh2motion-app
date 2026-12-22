@@ -584,18 +584,20 @@ fn euler_quat(degrees: [f64; 3], order: EulerOrder) -> DQuat {
 /// Builds a quaternion track from three Euler curves.
 /// How many slerp steps a rotation of `span` degrees needs so no single step
 /// exceeds half a turn (which a quaternion cannot represent as one step),
-/// capped and counting the cap.
-fn subdivision_steps(span: f64, report: &mut AnimationReport) -> usize {
+/// capped and counting the cap. `budget` is what the whole track has left: the cap
+/// alone lets every key of a long track multiply by a thousand.
+fn subdivision_steps(span: f64, budget: usize, report: &mut AnimationReport) -> usize {
     let wanted = (span / 180.0).ceil();
     // `span` is finite here — the key filter dropped non-finite values — but
     // clamp regardless, because the cast saturates rather than wrapping and one
     // absurd key would otherwise allocate without bound.
     let steps = if wanted.is_finite() {
-        (wanted as usize).clamp(1, MAX_SUBDIVISION)
+        wanted as usize
     } else {
         MAX_SUBDIVISION
     };
-    if steps == MAX_SUBDIVISION {
+    let steps = steps.clamp(1, MAX_SUBDIVISION.min(budget.max(1)));
+    if (steps as f64) < wanted || steps == MAX_SUBDIVISION {
         report.subdivisions_capped += 1;
     }
     steps
@@ -682,6 +684,9 @@ fn rotation_track(
     let mut out_times: Vec<f64> = Vec::with_capacity(usable.len());
     let mut quats: Vec<DQuat> = Vec::with_capacity(usable.len());
 
+    // Extra keys a track may gain: plenty for real spins, linear in the input.
+    let mut budget = MAX_SUBDIVISION + usable.len() * 4;
+
     out_times.push(times[first]);
     quats.push(euler_quat(key(first), order));
 
@@ -705,7 +710,8 @@ fn rotation_track(
         if span >= 180.0 {
             let from = euler_quat(previous, order);
             let to = euler_quat(current, order);
-            let steps = subdivision_steps(span, report);
+            let steps = subdivision_steps(span, budget, report);
+            budget = budget.saturating_sub(steps);
             for step in 1..=steps {
                 let t = step as f64 / steps as f64;
                 out_times.push(times[prev_i] + (times[i] - times[prev_i]) * t);

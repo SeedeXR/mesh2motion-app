@@ -1051,3 +1051,16 @@ fn a_non_finite_position_value_holds_the_last_good_one() {
         vec![50.0, 2.0, 3.0, 50.0, 2.0, 3.0, 70.0, 2.0, 3.0]
     );
 }
+
+#[test]
+fn a_long_track_of_absurd_steps_does_not_multiply_without_limit() {
+    // Each step alone is capped; five thousand of them would still be five
+    // million keys from a file of a few kilobytes.
+    let times: Vec<i64> = (0..5000).map(|i| i * 1_539_538_600).collect();
+    let spin: Vec<f64> = (0..5000).map(|i| f64::from(i % 2) * 1e6).collect();
+    let still = vec![0.0; 5000];
+    let scene = rotating_bone("", &times, [&spin, &still, &still]);
+    let (clip, _) = only_clip(&scene);
+    let keys = clip.tracks[0].times.len();
+    assert!((5000..40_000).contains(&keys), "{keys} keys");
+}

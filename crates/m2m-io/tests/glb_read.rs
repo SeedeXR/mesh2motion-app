@@ -605,3 +605,50 @@ fn malformed_shading_does_not_panic() {
     let _ = glb::read(include_bytes!("fixtures/glb-texcoord-accessor-panic.bin"));
     let _ = glb::read(include_bytes!("fixtures/glb-image-source-panic.bin"));
 }
+
+/// Accessors the crate would slice past, or fill gigabytes of zeros for.
+#[test]
+fn an_accessor_its_bytes_cannot_back_is_refused() {
+    let read_with = |accessor: &str, stride: &str| {
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":40}}],
+            "bufferViews":[{{"buffer":0,"byteLength":36{stride}}},{{"buffer":0,"byteOffset":36,"byteLength":4}}],
+            "accessors":[{{"componentType":5126,"type":"VEC3","min":[0,0,0],"max":[1,1,0],{accessor}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}]}}"#
+        );
+        glb::read(&build_glb(&json, &[0; 40])).expect("the file itself is well-formed")
+    };
+    let sparse = r#""sparse":{"count":1,"indices":{"bufferView":1,"componentType":5121},"values":{"bufferView":0}}"#;
+
+    let fine = read_with(r#""bufferView":0,"count":3"#, "");
+    assert_eq!(fine.primitives[0].positions.len(), 9);
+    for (accessor, stride) in [
+        (
+            r#""bufferView":0,"count":3"#.to_owned(),
+            r#","byteStride":4"#,
+        ),
+        (format!(r#""count":60000000,{sparse}"#), ""),
+    ] {
+        let document = read_with(&accessor, stride);
+        let read: usize = document.primitives.iter().map(|p| p.positions.len()).sum();
+        assert_eq!(read, 0, "{accessor} was read");
+        assert_eq!(document.report.invalid_accessors, 1, "{accessor}");
+    }
+}
+
+/// A cubic key is an in-tangent, a value and an out-tangent; only the value is a pose.
+#[test]
+fn a_cubic_channel_reads_as_one_value_per_key() {
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":80}],
+        "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":72}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+            {"bufferView":1,"componentType":5126,"count":6,"type":"VEC3"}],
+        "nodes":[{}],
+        "animations":[{"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],
+            "samplers":[{"input":0,"output":1,"interpolation":"CUBICSPLINE"}]}]}"#;
+    let numbers = [0.0f32, 1.0].into_iter().chain((0..18).map(|v| v as f32));
+    let bin: Vec<u8> = numbers.flat_map(f32::to_le_bytes).collect();
+    let document = glb::read(&build_glb(json, &bin)).expect("reads");
+    let channel = &document.clips[0].channels[0];
+    assert_eq!(channel.values, [3.0, 4.0, 5.0, 12.0, 13.0, 14.0]);
+}

@@ -32,8 +32,9 @@
 
 use crate::fbx::binary::{FbxNode, FbxProperty};
 use crate::fbx::dom::{Object, Scene};
+use crate::fbx::transform::EulerOrder;
 use crate::fbx::FbxError;
-use glam::{DMat4, DVec3, EulerRot};
+use glam::{DMat4, DVec3};
 
 /// The mesh's offset from its Model node.
 ///
@@ -90,13 +91,13 @@ impl GeometricTransform {
         let rotation = vec3("GeometricRotation", 0.0);
         let scaling = vec3("GeometricScaling", 1.0);
 
-        // FBX default rotation order is XYZ, applied as intrinsic rotations.
-        let radians = rotation * (std::f64::consts::PI / 180.0);
-        let quat = glam::DQuat::from_euler(EulerRot::XYZ, radians.x, radians.y, radians.z);
-
-        Self {
-            matrix: DMat4::from_scale_rotation_translation(scaling, quat, translation),
+        // The default order, whatever the Model's own rotation order says.
+        let [a, b, c] = EulerOrder::default().axis_quats(rotation.to_array());
+        let matrix = DMat4::from_scale_rotation_translation(scaling, a * b * c, translation);
+        if !matrix.is_finite() {
+            return Self::default();
         }
+        Self { matrix }
     }
 }
 
@@ -181,6 +182,9 @@ pub struct MeshGeometry {
     /// indices; `max(vertex_source) + 1` is only correct when every vertex
     /// takes part in a polygon, which is not guaranteed.
     pub source_vertex_count: usize,
+    /// Which of its Model's materials each triangle draws with, in connection
+    /// order. Empty when the mesh does not say, which means the first.
+    pub triangle_materials: Vec<u32>,
     /// What had to be approximated.
     pub report: GeometryReport,
 }
@@ -503,6 +507,15 @@ pub fn parse(object: &Object, pre_transform: GeometricTransform) -> Result<MeshG
     let uvs = node
         .child("LayerElementUV")
         .and_then(|n| read_layer(n, "UV", &["UVIndex"], 2, &mut out.report));
+    // The values here ARE material indices, though the file calls them
+    // `IndexToDirect` as if they pointed at a table.
+    let materials = node
+        .child("LayerElementMaterial")
+        .and_then(|n| read_layer(n, "Materials", &[], 1, &mut out.report))
+        .map(|layer| Layer {
+            indexed: false,
+            ..layer
+        });
     // Bound the work before any of it is sized from file content.
     let polygon_indices: &[i64] = if polygon_indices.len() > MAX_CORNERS {
         out.report.corners_over_limit = polygon_indices.len() - MAX_CORNERS;
@@ -553,6 +566,11 @@ pub fn parse(object: &Object, pre_transform: GeometricTransform) -> Result<MeshG
             .collect();
 
         for tri in triangulate(&positions, &mut out.report) {
+            if let Some(layer) = &materials {
+                let index = layer.at(corner_slots[0], polygon, corner_ids[0]);
+                out.triangle_materials
+                    .push(index.map_or(0.0, |v| v[0]).max(0.0) as u32);
+            }
             for &c in &tri {
                 let base = out.positions.len() / 3;
                 let p = DVec3::from(positions[c]);

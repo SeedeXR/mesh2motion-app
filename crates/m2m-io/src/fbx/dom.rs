@@ -182,6 +182,9 @@ pub struct Scene {
     /// rescales space. Mixamo writes 1.0 and exports centimetres, so a
     /// converter that assumes metres produces a 180-metre character.
     pub unit_scale: Option<f64>,
+    /// Which axis points up: 0 X, 1 Y, 2 Z. `None` when the file does not say,
+    /// which means Y.
+    pub up_axis: Option<i64>,
 }
 
 impl Scene {
@@ -198,8 +201,15 @@ impl Scene {
         // since the document is normally still alive alongside it.
         let links = collect_links(&doc);
         let version = doc.version;
-        let time_mode = read_time_mode(&doc);
-        let unit_scale = read_unit_scale(&doc);
+        let time_mode = global_setting(&doc, "TimeMode")
+            .and_then(FbxProperty::as_i64)
+            .and_then(|mode| i32::try_from(mode).ok());
+        // An ASCII file writes a whole number without a point, which reads as an
+        // integer whatever the property's declared type.
+        let unit_scale = global_setting(&doc, "UnitScaleFactor")
+            .and_then(FbxProperty::as_f64)
+            .filter(|scale| scale.is_finite() && *scale > 0.0);
+        let up_axis = global_setting(&doc, "UpAxis").and_then(FbxProperty::as_i64);
         let (objects, report) = collect_objects(doc);
         Self {
             version,
@@ -208,6 +218,7 @@ impl Scene {
             report,
             time_mode,
             unit_scale,
+            up_axis,
         }
     }
 
@@ -382,43 +393,28 @@ fn flatten_properties(node: &FbxNode) -> HashMap<String, TypedProperty> {
     out
 }
 
-/// Builds the connection graph from the `Connections` section.
-/// `GlobalSettings/Properties70`'s `TimeMode`. A root node, not an `Objects`
+/// A value from `GlobalSettings/Properties70`. A root node, not an `Objects`
 /// child, so it has to be read from the document before the objects are taken.
-fn read_time_mode(doc: &FbxDocument) -> Option<i32> {
+fn global_setting<'a>(doc: &'a FbxDocument, name: &str) -> Option<&'a FbxProperty> {
     doc.root("GlobalSettings")?
         .child("Properties70")?
         .children_named("P")
-        .find_map(|p| match (p.properties.first(), p.properties.get(4)) {
-            (Some(FbxProperty::Str(name)), Some(FbxProperty::I32(value))) if name == "TimeMode" => {
-                Some(*value)
-            }
-            _ => None,
-        })
+        .find(|p| p.properties.first().and_then(FbxProperty::as_str) == Some(name))?
+        .properties
+        .get(4)
 }
 
-/// `GlobalSettings/Properties70`'s `UnitScaleFactor`, in the same place and the
-/// same shape as `TimeMode` — a `Double` rather than an `int`.
-fn read_unit_scale(doc: &FbxDocument) -> Option<f64> {
-    doc.root("GlobalSettings")?
-        .child("Properties70")?
-        .children_named("P")
-        .find_map(|p| match (p.properties.first(), p.properties.get(4)) {
-            (Some(FbxProperty::Str(name)), Some(FbxProperty::F64(value)))
-                if name == "UnitScaleFactor" =>
-            {
-                Some(*value)
-            }
-            _ => None,
-        })
-}
-
+/// Builds the connection graph from the `Connections` section.
+///
+/// A connection listed twice is one connection. Kept twice, a mesh would be drawn
+/// twice, and a file could multiply its own geometry for the cost of a line.
 fn collect_links(doc: &FbxDocument) -> HashMap<i64, Links> {
     let mut out: HashMap<i64, Links> = HashMap::new();
     let Some(connections) = doc.root("Connections") else {
         return out;
     };
 
+    let mut seen = std::collections::HashSet::new();
     for c in connections.children_named("C") {
         // `C` properties are [type, from, to, propertyName?]. The type — "OO"
         // for object-to-object, "OP" for object-to-property — is what decides
@@ -433,6 +429,9 @@ fn collect_links(doc: &FbxDocument) -> HashMap<i64, Links> {
             .get(3)
             .and_then(FbxProperty::as_str)
             .map(normalise_name);
+        if !seen.insert((from, to, property.clone())) {
+            continue;
+        }
 
         out.entry(from).or_default().parents.push(Link {
             id: to,

@@ -1443,23 +1443,17 @@ pub fn export_glb(
         return Ok(m2m_io::glb::write(&document)?);
     }
 
-    let (mesh, weights, _) = solve(model, skeleton, falloff)?;
+    let (_, weights, _) = solve(model, skeleton, falloff)?;
 
-    // Only a glTF source can be augmented in place. An FBX is rebuilt, keeping
-    // the normals and UVs the reader carried through (materials/textures are not
-    // read from FBX yet).
-    if !model.starts_with(b"glTF") {
-        let document = rigged_document(
-            skeleton,
-            &mesh,
-            &weights,
-            Vec::new(),
-            fbx_source_shading(model),
-            clip.into_iter().collect(),
-        );
-        return Ok(m2m_io::glb::write(&document)?);
-    }
-
+    // An FBX is written as a glTF first, so both kinds of source are augmented the
+    // same way and an FBX with several materials keeps them all.
+    let converted;
+    let model = if model.starts_with(b"glTF") {
+        model
+    } else {
+        converted = m2m_io::glb::write(&meshes_only(m2m_io::import::load(model)?))?;
+        &converted
+    };
     let document = m2m_io::glb::read(model)?;
     let bones = graft_bones(skeleton);
     let per_primitive = per_primitive_skins(&document, &weights)?;
@@ -1471,6 +1465,37 @@ pub fn export_glb(
         &per_primitive,
         animation.as_ref(),
     )?)
+}
+
+/// A document's meshes and materials without its skeleton, each mesh placed
+/// where the skeleton had it. The primitives keep their order.
+fn meshes_only(mut document: m2m_io::glb::Document) -> m2m_io::glb::Document {
+    let world = document.world_transforms();
+    let mut nodes: Vec<m2m_io::glb::Node> = Vec::new();
+    let mut placed = std::collections::HashMap::new();
+    for primitive in &mut document.primitives {
+        primitive.joints.clear();
+        primitive.weights.clear();
+        let Some(node) = primitive.node else { continue };
+        primitive.node = Some(*placed.entry(node).or_insert_with(|| {
+            let (scale, rotation, translation) = world[node].to_scale_rotation_translation();
+            nodes.push(m2m_io::glb::Node {
+                name: document.nodes[node].name.clone(),
+                parent: None,
+                transform: m2m_io::glb::Trs {
+                    translation: translation.to_array(),
+                    rotation: rotation.to_array(),
+                    scale: scale.to_array(),
+                },
+                skin: None,
+            });
+            nodes.len() - 1
+        }));
+    }
+    document.nodes = nodes;
+    document.skins.clear();
+    document.clips.clear();
+    document
 }
 
 /// The skeleton as grafting bones: local rest transform and inverse bind matrix

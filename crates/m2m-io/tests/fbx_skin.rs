@@ -313,6 +313,7 @@ fn influence_limit_is_enforced_when_a_vertex_is_over_weighted() {
         uvs: None,
         vertex_source: vec![0],
         source_vertex_count: 1,
+        triangle_materials: Vec::new(),
         report: Default::default(),
     };
 
@@ -373,6 +374,7 @@ fn a_weight_too_small_to_survive_f32_is_treated_as_no_weight() {
         uvs: None,
         vertex_source: vec![0, 1],
         source_vertex_count: 2,
+        triangle_materials: Vec::new(),
         report: Default::default(),
     };
 
@@ -430,6 +432,7 @@ fn a_weight_too_small_is_not_stored_as_an_influence() {
         uvs: None,
         vertex_source: vec![0],
         source_vertex_count: 1,
+        triangle_materials: Vec::new(),
         report: Default::default(),
     };
 
@@ -488,6 +491,7 @@ fn influences_whose_total_overflows_fall_back_instead_of_zeroing() {
         uvs: None,
         vertex_source: vec![0],
         source_vertex_count: 1,
+        triangle_materials: Vec::new(),
         report: Default::default(),
     };
 

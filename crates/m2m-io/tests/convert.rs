@@ -277,14 +277,13 @@ fn a_joint_is_only_deforming_for_the_skin_it_belongs_to() {
 #[test]
 fn welding_collapses_the_per_corner_expansion_losslessly() {
     // `geometry::parse` expands every polygon corner into its own vertex so
-    // per-corner normals and UVs have somewhere to live. Welding by source
-    // vertex removes that bloat WITHOUT changing the geometry, and carries one
-    // normal and UV per welded vertex (the first corner's) so shading survives.
+    // per-corner normals and UVs have somewhere to live. Welding removes that
+    // bloat WITHOUT changing the geometry or its shading.
     let document = document();
 
     // Measured: the reference rig's two meshes are 10,514 and 14,232 source
-    // vertices, which is exactly what Blender reports for the original mesh —
-    // before welding the converter produced 62,520 and 84,816.
+    // vertices and 62,520 and 84,816 corners. What stays above the source
+    // counts is UV seams, where one vertex has two UVs (and 62 hard edges).
     let counts: Vec<usize> = document
         .primitives
         .iter()
@@ -292,8 +291,8 @@ fn welding_collapses_the_per_corner_expansion_losslessly() {
         .collect();
     assert_eq!(
         counts,
-        vec![10514, 14232],
-        "welding did not reach source counts"
+        vec![12473, 15901],
+        "welding split more than the seams"
     );
 
     for primitive in &document.primitives {
@@ -374,7 +373,7 @@ fn welding_does_not_move_a_single_vertex() {
         let primitive = welded
             .primitives
             .iter()
-            .find(|p| p.positions.len() / 3 == mesh.source_vertex_count)
+            .find(|p| p.indices.len() == mesh.indices.len())
             .expect("a welded primitive for this mesh");
 
         // The original mesh's indices are the identity `0..n`, so corner `i`
@@ -458,6 +457,214 @@ fn an_embedded_fbx_texture_is_read_back() {
     assert_eq!(document.primitives[0].material, Some(0));
 }
 
+/// An ASCII FBX of the given objects, connections and global settings.
+fn ascii(objects: &str, connections: &[(i64, i64, &str)], settings: &str) -> glb::Document {
+    let connections: String = connections
+        .iter()
+        .map(|(from, to, property)| match *property {
+            "" => format!("C: \"OO\",{from},{to}\n"),
+            property => format!("C: \"OP\",{from},{to},\"{property}\"\n"),
+        })
+        .collect();
+    let text = format!(
+        "; FBX 7.4.0 project file\nFBXHeaderExtension:  {{\nFBXVersion: 7400\n}}\n\
+         GlobalSettings:  {{\nProperties70:  {{\n{settings}\n}}\n}}\n\
+         Objects:  {{\n{objects}\n}}\nConnections:  {{\n{connections}}}\n"
+    );
+    // The reader goes by indentation, as every exporter writes it.
+    let mut depth = 0usize;
+    let text: String = text
+        .lines()
+        .map(|line| {
+            depth -= usize::from(line.starts_with('}'));
+            let line = format!("{}{line}\n", "\t".repeat(depth));
+            depth += usize::from(line.ends_with("{\n"));
+            line
+        })
+        .collect();
+    let parsed = m2m_io::fbx::text::parse(&text).expect("parses");
+    fbx_to_gltf(&Scene::from_document(parsed)).expect("converts")
+}
+
+/// A one-triangle mesh model: Model 1 drawing Geometry 2, plus extra layers.
+fn triangle(model_properties: &str, layers: &str) -> String {
+    format!(
+        "Model: 1, \"Model::m\", \"Mesh\" {{\nProperties70:  {{\n{model_properties}\n}}\n}}\n\
+         Geometry: 2, \"Geometry::g\", \"Mesh\" {{\n\
+         Vertices: *12 {{\na: 0,0,0,100,0,0,0,100,0,0,0,100\n}}\n\
+         PolygonVertexIndex: *6 {{\na: 0,1,-3,0,2,-4\n}}\n{layers}\n}}\n"
+    )
+}
+
+const DRAWN: [(i64, i64, &str); 2] = [(1, 0, ""), (2, 1, "")];
+
+/// Every vertex where the file's nodes put it.
+fn placed(document: &glb::Document) -> Vec<glam::Vec3> {
+    let world = document.world_transforms();
+    let primitives = document.primitives.iter();
+    primitives
+        .flat_map(|p| {
+            let world = world[p.node.unwrap()];
+            let points = p.positions.chunks_exact(3).map(glam::Vec3::from_slice);
+            points.map(move |v| world.transform_point3(v))
+        })
+        .collect()
+}
+
+#[test]
+fn a_z_up_file_in_whole_metres_stands_up_at_full_size() {
+    // An ASCII exporter writes `100`, not `100.0`, which reads as an integer.
+    let settings = "P: \"UpAxis\", \"int\", \"Integer\", \"\",2\n\
+                    P: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100";
+    let points = placed(&ascii(&triangle("", ""), &DRAWN, settings));
+    // The vertex 100 units up file Z is 100 metres up glTF Y.
+    let top = points.iter().copied().max_by(|a, b| a.y.total_cmp(&b.y));
+    assert!(
+        top.unwrap().distance(glam::Vec3::Y * 100.0) < 1e-3,
+        "{top:?}"
+    );
+}
+
+#[test]
+fn a_connection_listed_twice_draws_once_and_a_curve_is_not_a_mesh() {
+    let curve = "Model: 3, \"Model::ctrl\", \"NurbsCurve\" {\n}\n\
+                 Geometry: 4, \"Geometry::c\", \"NurbsCurve\" {\nOrder: 4\n}\n";
+    let connections = [DRAWN[0], DRAWN[1], DRAWN[1], (3, 0, ""), (4, 3, "")];
+    let document = ascii(&(triangle("", "") + curve), &connections, "");
+    assert_eq!(document.primitives.len(), 1);
+}
+
+#[test]
+fn a_bone_scaled_to_nothing_stays_finite() {
+    let flat = "P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",0,0,0";
+    let document = ascii(&triangle(flat, ""), &DRAWN, "");
+    let transform = document.nodes[0].transform;
+    assert!(
+        transform.rotation.iter().all(|v| v.is_finite()),
+        "{transform:?}"
+    );
+}
+
+#[test]
+fn geometric_rotation_turns_x_first() {
+    let turned = "P: \"GeometricRotation\", \"Vector3D\", \"Vector\", \"\",90,0,90";
+    let points = placed(&ascii(&triangle(turned, ""), &DRAWN, ""));
+    // +Y, turned 90 about X to +Z, is then left alone by the turn about Z.
+    assert!(
+        points.iter().any(|p| p.distance(glam::Vec3::Z) < 1e-5),
+        "{points:?}"
+    );
+}
+
+#[test]
+fn each_polygon_keeps_its_own_material_and_uv() {
+    let layers = "LayerElementUV: 0 {\nMappingInformationType: \"ByPolygonVertex\"\n\
+                  ReferenceInformationType: \"Direct\"\n\
+                  UV: *12 {\na: 0,0,1,0,0,1,0.5,0,0.25,0,0,0.5\n}\n}\n\
+                  LayerElementMaterial: 0 {\nMappingInformationType: \"ByPolygon\"\n\
+                  ReferenceInformationType: \"IndexToDirect\"\nMaterials: *2 {\na: 1,0\n}\n}";
+    let material = |id: i64, red: f32| {
+        format!(
+            "Material: {id}, \"Material::m{id}\", \"\" {{\nProperties70:  {{\n\
+             P: \"DiffuseColor\", \"Color\", \"\", \"A\",{red:?},0.0,0.0\n}}\n}}\n"
+        )
+    };
+    let objects = triangle("", layers) + &material(5, 0.25) + &material(6, 0.75);
+    let connections = [DRAWN[0], DRAWN[1], (5, 1, ""), (6, 1, "")];
+    let document = ascii(&objects, &connections, "");
+
+    assert_eq!(document.mesh_count(), 1, "still one mesh");
+    let reds: Vec<(f32, f32)> = document
+        .primitives
+        .iter()
+        .map(|p| {
+            let red = document.materials[p.material.unwrap()].base_color_factor[0];
+            (red, p.uvs[0])
+        })
+        .collect();
+    // The second polygon draws with the first material and starts at U 0.5: the
+    // shared source vertex 0 kept both of its UVs.
+    assert_eq!(reds, [(0.25, 0.5), (0.75, 0.0)]);
+}
+
+/// A file saved with its arm raised: the mesh follows the bone it is bound to.
+#[test]
+fn a_mesh_saved_off_its_bind_pose_follows_its_bones() {
+    let bone = "Model: 3, \"Model::arm\", \"LimbNode\" {\nProperties70:  {\n\
+                P: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",0,0,90\n}\n}\n";
+    let identity = "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1";
+    let skin = format!(
+        "Deformer: 4, \"Deformer::skin\", \"Skin\" {{\n}}\n\
+         Deformer: 5, \"SubDeformer::arm\", \"Cluster\" {{\n\
+         Indexes: *4 {{\na: 0,1,2,3\n}}\nWeights: *4 {{\na: 1,1,1,1\n}}\n\
+         Transform: *16 {{\na: {identity}\n}}\nTransformLink: *16 {{\na: {identity}\n}}\n}}\n"
+    );
+    let connections = [
+        DRAWN[0],
+        DRAWN[1],
+        (3, 0, ""),
+        (4, 2, ""),
+        (5, 4, ""),
+        (3, 5, ""),
+    ];
+    let document = ascii(&(triangle("", "") + bone + &skin), &connections, "");
+    assert_eq!(document.skins.len(), 1);
+    // +X swings to +Y with the arm; a mesh left at its bind would still have +X.
+    let points = placed(&document);
+    assert!(points.iter().all(|p| p.x < 1e-5), "{points:?}");
+    assert!(points.iter().any(|p| p.distance(glam::Vec3::Y) < 1e-5));
+}
+
+/// Found by fuzzing: the plain geometry took the skinned one's skin.
+#[test]
+fn two_geometries_on_one_model_do_not_share_a_skin() {
+    let plain = triangle("", "")
+        .replace("Model: 1,", "Model: 9,")
+        .replace("Geometry: 2,", "Geometry: 6,");
+    let identity = "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1";
+    let skin = format!(
+        "Model: 3, \"Model::arm\", \"LimbNode\" {{\n}}\n\
+         Deformer: 4, \"Deformer::skin\", \"Skin\" {{\n}}\n\
+         Deformer: 5, \"SubDeformer::arm\", \"Cluster\" {{\n\
+         Indexes: *1 {{\na: 0\n}}\nWeights: *1 {{\na: 1\n}}\n\
+         Transform: *16 {{\na: {identity}\n}}\nTransformLink: *16 {{\na: {identity}\n}}\n}}\n"
+    );
+    let connections = [
+        DRAWN[0],
+        DRAWN[1],
+        (6, 1, ""),
+        (3, 0, ""),
+        (4, 2, ""),
+        (5, 4, ""),
+        (3, 5, ""),
+    ];
+    let document = ascii(&(triangle("", "") + &plain + &skin), &connections, "");
+    assert_eq!(document.primitives.len(), 2);
+    for primitive in &document.primitives {
+        let skinned = document.nodes[primitive.node.unwrap()].skin.is_some();
+        assert_eq!(skinned, !primitive.joints.is_empty());
+    }
+}
+
+/// Chains as deep as a file likes, without a stack to overflow.
+#[test]
+fn a_very_deep_node_chain_is_resolved() {
+    let link = |index: usize| glb::Node {
+        name: String::new(),
+        parent: index.checked_sub(1),
+        transform: glb::Trs {
+            translation: [1.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+        },
+        skin: None,
+    };
+    let mut document = document();
+    document.nodes = (0..200_000).map(link).collect();
+    let end = document.world_transforms()[199_999].w_axis.x;
+    assert_eq!(end, 200_000.0);
+}
+
 /// Baking flattens every skinned mesh node to identity and puts the geometry in
 /// world metres — the structure three.js renders without folding the mesh up
 /// with the FBX armature's scale.
@@ -465,7 +672,20 @@ fn an_embedded_fbx_texture_is_read_back() {
 fn baking_flattens_skinned_nodes_for_display() {
     use glam::Vec3;
     let mut document = fbx_to_gltf(&scene()).expect("converts");
+    // Something parented to a skinned mesh, which has to stay where it is.
+    let mesh_node = document.nodes.iter().position(|n| n.skin.is_some());
+    let mut prop = document.nodes[mesh_node.expect("a skinned node")].clone();
+    prop.parent = mesh_node;
+    prop.skin = None;
+    prop.transform.translation = [1.0, 2.0, 3.0];
+    document.nodes.push(prop);
+    let prop_world = *document.world_transforms().last().expect("nodes");
     document.bake_skinned_meshes();
+    let after = *document.world_transforms().last().expect("nodes");
+    assert!(
+        after.abs_diff_eq(prop_world, 1e-5),
+        "{after} != {prop_world}"
+    );
 
     for node in &document.nodes {
         if node.skin.is_some() {
